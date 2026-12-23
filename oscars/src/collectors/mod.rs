@@ -13,3 +13,6 @@ pub mod null_collector_branded;
 
 #[cfg(feature = "mark_sweep_branded")]
 pub mod mark_sweep_branded;
+
+#[cfg(feature = "windowed")]
+pub mod traced;

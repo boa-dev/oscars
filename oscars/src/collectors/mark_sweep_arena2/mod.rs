@@ -66,20 +66,20 @@ type GcErasedPointer = NonNull<ArenaHeapItem<GcBox<NonTraceable>>>;
 pub(crate) type ErasedEphemeron = NonNull<ArenaHeapItem<Ephemeron<NonTraceable, NonTraceable>>>;
 
 /* TODO: Figure out the best way to adapt the thread local concept in no_std
-*
-* NOTE: Maybe, the thread_local should be left up to the user or a std feature
-*
-* use core::cell::{RefCell, Cell};
-*
-* thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
-* thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
-*     config: GcConfig::default(),
-*     runtime: GcRuntimeData::default(),
-*     strongs: Vec::default(),
-*     weaks: Vec::default(),
-*     weak_maps: Vec::default(),
-* }));
-*/
+ *
+ * NOTE: Maybe, the thread_local should be left up to the user or a std feature
+ *
+ * use core::cell::{RefCell, Cell};
+ *
+ * thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
+ * thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
+ *     config: GcConfig::default(),
+ *     runtime: GcRuntimeData::default(),
+ *     strongs: Vec::default(),
+ *     weaks: Vec::default(),
+ *     weak_maps: Vec::default(),
+ * }));
+ */
 
 #[derive(Default)]
 pub struct MarkSweepGarbageCollector {
