@@ -20,8 +20,13 @@
 //! - **The allocator checks alignment, rejects oversize, and detects double
 //!   frees.**
 //!
-//! A `Drop` of a heap value must not allocate (it panics). Any panic during
-//! a collection, such as one from a `Trace` impl or a `Drop`, aborts.
+//! A finalizer may revive a dead object by storing it where marking reaches
+//! it: when any finalizer ran, the collection marks again from the roots
+//! and keeps whatever that reaches. A finalizer or `Drop` must not allocate
+//! (it panics). Under `std`, a panic out of a finalizer or `Drop` is
+//! resumed once the collection is complete. Any other panic during a
+//! collection, such as one from a `Trace` impl, aborts, and so does every
+//! panic without `std`, where nothing can be caught.
 //!
 //! ```
 //! use oscars::collectors::windowed::{GcContext, Rootable, Trace, Finalize, Tracer};
@@ -44,11 +49,14 @@
 //! ```
 
 mod collect;
+mod detached;
 mod gc;
 mod heap;
 mod mutation;
 mod pacing;
 mod root;
+mod weak;
+mod weak_map;
 
 #[cfg(test)]
 mod tests;
@@ -56,12 +64,16 @@ mod tests;
 pub use crate::collectors::alloc_error::AllocError;
 pub use crate::collectors::config::{ConfigError, GcConfig, Poison};
 pub use crate::collectors::traced::{
-    Finalize, GcCell, GcPointer, GcRef, GcRefCell, GcRefMut, HeapId, Mutator, ObjectId,
-    PersistentRoot, RootHandle, Rootable, Trace, Tracer, Write, field, unsize, variant,
+    EdgeStack, Finalize, GcCell, GcPointer, GcRef, GcRefCell, GcRefMut, HeapId, Mutator, ObjectId,
+    PersistentRoot, RootHandle, RootPin, Rootable, Trace, TracedRef, Tracer, Write, field, unsize,
+    variant,
 };
+pub use detached::DetachedContext;
 pub use gc::Gc;
 pub use mutation::MutationContext;
 pub use root::Root;
+pub use weak::{Ephemeron, PersistentWeak, Weak};
+pub use weak_map::{WeakMap, WeakSet};
 
 use core::cell::{Cell, RefCell};
 use core::marker::PhantomData;
@@ -73,7 +85,8 @@ use rust_alloc::vec::Vec;
 
 use gc::GcBox;
 
-use crate::collectors::traced::mark::Space;
+use crate::collectors::traced::mark::{EphemeronEntry, Space};
+use crate::collectors::traced::weak_table::WeakTable;
 use crate::collectors::traced::{IdCounter, RootTable};
 use pacing::{Allowance, HEAP_LIMIT_FLOOR};
 
@@ -99,6 +112,8 @@ pub struct GcContext {
     heap_id: HeapId,
     heap: RefCell<Heap>,
     roots: Rc<RefCell<RootTable>>,
+    ephemerons: RefCell<Vec<EphemeronEntry>>,
+    weaks: RefCell<WeakTable>,
     next_alloc_id: IdCounter,
     collections: Cell<usize>,
     collect_requested: Cell<bool>,
@@ -128,6 +143,8 @@ impl GcContext {
             heap_id: HeapId::fresh(),
             heap: RefCell::new(Heap::default().with_page_size(config.page_size.get())),
             roots: Rc::new(RefCell::new(RootTable::default())),
+            ephemerons: RefCell::new(Vec::new()),
+            weaks: RefCell::new(WeakTable::default()),
             next_alloc_id: IdCounter::default(),
             collections: Cell::new(0),
             collect_requested: Cell::new(false),
@@ -146,6 +163,8 @@ impl GcContext {
         f(MutationContext {
             heap: &self.heap,
             roots: &self.roots,
+            ephemerons: &self.ephemerons,
+            weaks: &self.weaks,
             next_alloc_id: &self.next_alloc_id,
             collect_requested: &self.collect_requested,
             allowance: &self.allowance,
@@ -187,6 +206,8 @@ impl GcContext {
     /// of an interpreter dispatch loop, not an arbitrary allocation site.
     /// No [`Write`] (or guard borrowed from one) obtained before the call
     /// may be used after it.
+    /// Nor may a reference from [`Ephemeron::value`]: the collection drops
+    /// the value if the key died.
     ///
     /// Never moves objects, so a handle reachable from `trace_roots` only
     /// transitively stays valid.
@@ -249,15 +270,36 @@ impl GcContext {
         self.heap.borrow().pools_len()
     }
 
+    /// Number of live weak table entries (one per weakly-referenced object).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn weak_entry_count(&self) -> usize {
+        self.weaks.borrow().live_entries()
+    }
+
+    /// Number of registered ephemerons.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn ephemeron_count(&self) -> usize {
+        self.ephemerons.borrow().len()
+    }
+
     /// Number of registered roots.
     #[must_use]
     pub fn root_count(&self) -> usize {
         self.roots.borrow().len()
     }
 
+    /// Number of registered roots with a live [`RootPin`]: an embedder
+    /// holds a borrow into each one's object.
+    #[must_use]
+    pub(crate) fn pinned_root_count(&self) -> usize {
+        self.roots.borrow().pinned_len()
+    }
+
     /// This context's id, unique per process. Every handle that names a
-    /// context ([`RootHandle`]) records it and panics when used with
-    /// another context.
+    /// context ([`RootHandle`], [`TracedRef`], [`PersistentWeak`]) records it
+    /// and panics when used with another context.
     #[inline]
     #[must_use]
     pub fn heap_id(&self) -> HeapId {
@@ -268,7 +310,8 @@ impl GcContext {
 impl Drop for GcContext {
     /// Destroys every surviving object, as a collection destroys dead ones.
     /// Without this the heap's slabs would be freed with live destructors
-    /// un-run.
+    /// un-run. A panic out of a finalizer or `Drop` is resumed once the
+    /// heap is freed.
     ///
     /// Handles that outlive the context see the root table marked dead
     /// first, so reading through one panics instead of dangling.
@@ -278,12 +321,18 @@ impl Drop for GcContext {
         let all: Vec<NonNull<u8>> = live_objects(&heap).collect();
         drop(heap);
 
-        self.destroy(&all);
+        let panicked = self.destroy(
+            &all,
+            &[],
+            crate::collectors::traced::weak_table::ClearWeak::No,
+        );
 
         let mut heap = self.heap.borrow_mut();
         for ptr in all {
             heap.free_slot(ptr);
         }
+        drop(heap);
+        panicked.resume();
     }
 }
 

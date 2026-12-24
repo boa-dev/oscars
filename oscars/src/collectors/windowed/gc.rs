@@ -7,27 +7,40 @@ use core::ptr::NonNull;
 use super::{Finalize, Trace, Tracer, Write};
 use crate::collectors::traced::mark::MarkBits;
 use crate::collectors::traced::trace::sealed::{Edge, FromEdge};
-use crate::collectors::traced::trace::{GcPointer, VTable};
+use crate::collectors::traced::trace::{DropKind, GcPointer, VTable};
+use crate::collectors::traced::weak_table::WeakIndex;
 use crate::collectors::traced::{ObjectId, Unsize, unsize_sealed};
 
 /// Per-object header: a static vtable pointer (which carries the type id),
-/// the allocation's identity, and the mark bit.
+/// the allocation's identity, its weak-table slot, and mark and finalize
+/// bits.
 pub struct GcHeader {
     pub(crate) vtable: &'static VTable,
     /// Unique per allocation and never reused: this is [`Gc::identity`]. Set to
-    /// [`ObjectId::FREED`] before the slot is released.
+    /// [`ObjectId::FREED`] before the slot is released. Also validates
+    /// ephemeron registry entries during a cycle, while the heap is mapped.
     pub(crate) alloc_id: ObjectId,
+    /// This object's entry in the context's weak table, if any. One entry
+    /// per weakly-referenced object, shared by every `Weak` to it, cleared
+    /// during sweep.
+    pub(crate) weak_index: Cell<Option<WeakIndex>>,
     pub(crate) marked: Cell<bool>,
+    /// `Trace::needs_finalize` of the object's type: whether a dead object's
+    /// `vtable.finalize` must run. Written at allocation, because a trait
+    /// method cannot be evaluated into the `const` vtable.
+    pub(crate) needs_finalize: bool,
 }
 
 impl GcHeader {
-    /// A fresh, unmarked header.
+    /// A fresh, unmarked header with no weak entry.
     #[inline]
-    pub(crate) fn new(vtable: &'static VTable, alloc_id: ObjectId) -> Self {
+    pub(crate) fn new(vtable: &'static VTable, alloc_id: ObjectId, needs_finalize: bool) -> Self {
         Self {
             vtable,
             alloc_id,
+            weak_index: Cell::new(None),
             marked: Cell::new(false),
+            needs_finalize,
         }
     }
 
@@ -64,11 +77,43 @@ impl MarkBits for GcHeader {
 /// Heap representation of a GC-managed value.
 pub type GcBox<T> = crate::collectors::traced::trace::GcBox<GcHeader, T>;
 
+/// The vtable for `T`, for installing after a deferred initialisation.
+pub(crate) fn vtable_of<T: Trace + Finalize>() -> &'static VTable {
+    VTable::of::<GcHeader, T>()
+}
+
+/// Vtable used while a `new_cyclic` allocation is still uninitialised.
+///
+/// Every entry is a no-op, so if the initialiser panics the half-built
+/// object is swept without anything being traced or dropped. The real vtable
+/// is installed only once the value is in place.
+pub(crate) static UNINIT_VTABLE: VTable = VTable {
+    type_name: || "<uninit>",
+    trace: |_, _| {},
+    type_id: || typeid::of::<()>(),
+    finalize: |_| {},
+    drop_in_place: |_| {},
+    drop_kind: DropKind::Never,
+};
+
+impl<T> GcBox<core::mem::MaybeUninit<T>> {
+    /// A box whose value is not yet written, carrying the no-op vtable.
+    ///
+    /// `MaybeUninit<T>` has the same layout as `T`, so this occupies exactly
+    /// the slot a `GcBox<T>` will.
+    pub(crate) fn new_uninit(alloc_id: ObjectId) -> Self {
+        Self {
+            header: GcHeader::new(&UNINIT_VTABLE, alloc_id, false),
+            value: core::mem::MaybeUninit::uninit(),
+        }
+    }
+}
+
 impl<T: Trace + Finalize> GcBox<T> {
     #[inline(always)]
     pub(crate) fn new(value: T, alloc_id: ObjectId) -> Self {
         Self {
-            header: GcHeader::new(VTable::of::<GcHeader, T>(), alloc_id),
+            header: GcHeader::new(VTable::of::<GcHeader, T>(), alloc_id, T::needs_finalize()),
             value,
         }
     }

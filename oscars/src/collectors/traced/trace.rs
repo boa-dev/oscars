@@ -5,6 +5,10 @@ use core::ptr::NonNull;
 
 use rust_alloc::vec::Vec;
 
+use super::id::HeapId;
+use super::root::{Mutator, TracedRef};
+use super::weak_table::{ContextKey, WeakTable};
+
 pub use crate::collectors::common::Finalize;
 
 /// Marks every GC pointer reachable from `self`.
@@ -14,24 +18,42 @@ pub use crate::collectors::common::Finalize;
 /// An implementation MUST visit every `Gc` it owns, exactly once. Missing an
 /// edge lets the collector free a reachable object.
 ///
-/// # Destruction
+/// # Finalization and destruction
 ///
 /// A collection, and the context's teardown, destroys a batch of dead
-/// objects in two phases:
+/// objects in three phases:
 ///
-/// 1. every dead object is marked freed;
-/// 2. every dead object with drop glue is dropped, in no particular order.
+/// 1. every dead object whose type [needs it](Self::needs_finalize) is
+///    finalized: its own [`Finalize::finalize`], then
+///    [`finalize_fields`](Self::finalize_fields), which runs the finalizers
+///    of everything it owns by value (fields, container elements; never
+///    across a `Gc` edge, whose target is finalized as its own object);
+///    and so is the value of every surviving ephemeron whose key died, with
+///    [`run_finalizer`](Self::run_finalizer);
 ///
-/// So a `Drop` of a GC-managed value must not dereference another GC
-/// object, through a `Gc`: it may already be dropped. An `unsafe impl`
-/// promises this for the type's `Drop`; the derive forbids `Drop` on the
-/// type outright. In debug builds a `Gc` dereference panics with
-/// `[use-after-free]`, because the whole batch is marked freed before the
-/// first drop.
+///    If any finalizer ran, a collection then marks again from its roots:
+///    a finalizer may have stored a dead object where marking reaches it.
+///    Whatever that reaches is revived, already finalized, and leaves the
+///    batch; its finalizer runs again when it next dies;
+/// 2. every dead object is marked freed;
+/// 3. every dead object with drop glue is dropped, in no particular order,
+///    and so is each of those ephemeron values, which leaves the ephemeron
+///    empty.
 ///
-/// A `Drop` must not allocate in the context collecting: it panics. Any
-/// panic during a collection, such as one from [`trace`](Self::trace) or a
-/// `Drop`, aborts the process.
+/// So a finalizer sees every other dead object intact, and a `Drop` of a
+/// GC-managed value must not dereference another GC object, through a `Gc`:
+/// it may already be dropped. Cleanup that reads another
+/// object belongs in `Finalize`. An `unsafe impl` promises this for the
+/// type's `Drop`; the derive forbids `Drop` on the type outright. In debug
+/// builds a `Gc` dereference panics with `[use-after-free]`, because the
+/// whole batch is marked freed before the first drop.
+///
+/// A finalizer or `Drop` must not allocate in the context collecting: it
+/// panics. Under `std` each finalizer and `Drop` runs inside
+/// `catch_unwind`, and the first panic resumes once the collection is
+/// complete. Any other panic during a collection, such as one from
+/// [`trace`](Self::trace), aborts the process, as does every panic without
+/// `std`.
 pub unsafe trait Trace {
     /// Visits every directly-owned `Gc`.
     fn trace(&self, tracer: &mut Tracer<'_>);
@@ -61,7 +83,7 @@ pub unsafe trait Trace {
     ///
     /// Defaults to `true`, which is always sound. `#[derive(Trace)]`
     /// computes it from `Finalize::custom` and the traced fields;
-    /// containers ask their elements; leaf types and handles (`Gc`)
+    /// containers ask their elements; leaf types and handles (`Gc`, `Weak`)
     /// return `false`. An implementation returning `false` MUST make
     /// [`run_finalizer`](Self::run_finalizer) and
     /// [`finalize_fields`](Self::finalize_fields) no-ops in effect.
@@ -93,6 +115,8 @@ pub(crate) struct VTable {
     /// than a value because `typeid::of` is not `const`.
     pub(crate) type_id: fn() -> core::any::TypeId,
     pub(crate) trace: unsafe fn(NonNull<u8>, &mut Tracer<'_>),
+    /// `Finalize::finalize`, then `Trace::finalize_fields`.
+    pub(crate) finalize: unsafe fn(NonNull<u8>),
     pub(crate) drop_in_place: unsafe fn(NonNull<u8>),
     /// Whether a dead object is handed to `drop_in_place`.
     pub(crate) drop_kind: DropKind,
@@ -101,7 +125,7 @@ pub(crate) struct VTable {
 /// When the collector runs a dead object's `drop_in_place`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DropKind {
-    /// No drop glue: a dead object is freed, never dropped.
+    /// No drop glue: a dead object is finalized and freed, never dropped.
     Never,
     /// `core::mem::needs_drop::<T>()`: always dropped.
     Always,
@@ -141,6 +165,12 @@ impl VTable {
                 trace: |ptr, tracer| {
                     // SAFETY: caller guarantees `ptr` is a live `GcBox<H, T>`.
                     unsafe { &(*ptr.cast::<GcBox<H, T>>().as_ptr()).value }.trace(tracer);
+                },
+                finalize: |ptr| {
+                    // SAFETY: caller guarantees `ptr` is a `GcBox<H, T>` not yet dropped.
+                    let value = unsafe { &(*ptr.cast::<GcBox<H, T>>().as_ptr()).value };
+                    Finalize::finalize(value);
+                    Trace::finalize_fields(value);
                 },
                 drop_in_place: |ptr| {
                     // SAFETY: caller guarantees `ptr` is a dead `GcBox<H, T>`,
@@ -199,6 +229,13 @@ impl Tracer<'_> {
         self.sink.edge(ptr);
     }
 
+    /// Reports the strong edge a [`TracedRef`] holds: marks its referent, if
+    /// it is still alive and belongs to this context.
+    #[inline]
+    pub fn visit_traced<T>(&mut self, traced: &TracedRef<T>) {
+        self.sink.traced_edge(traced.key());
+    }
+
     /// Conservatively roots `addr`: marks the object starting exactly there,
     /// if any. A word that only looks like an address retains its object for
     /// one cycle; untag tagged pointers first.
@@ -217,31 +254,224 @@ impl Tracer<'_> {
             self.sink.maybe_edge(word);
         }
     }
+
+    /// Reports every edge `stack` holds.
+    ///
+    /// # Panics
+    ///
+    /// If `stack` belongs to another context than the one collecting.
+    ///
+    /// # Safety
+    ///
+    /// Each edge's object is live: every collection since the edge was
+    /// pushed has traced it, here or through another edge.
+    #[inline]
+    pub unsafe fn visit_edge_stack(&mut self, stack: &EdgeStack) {
+        if self.sink.heap_id().is_some_and(|heap| heap != stack.heap) {
+            foreign_edge_stack();
+        }
+        for &edge in &stack.edges {
+            match edge {
+                EdgeRepr::Exact(ptr) => self.sink.edge(ptr),
+                EdgeRepr::Conservative(word) => self.sink.maybe_edge(word),
+            }
+        }
+    }
 }
 
 pub(crate) trait EdgeSink {
     fn edge(&mut self, ptr: NonNull<u8>);
 
+    /// Resolves a [`TracedRef`]'s weak-table entry and reports its referent
+    /// as an edge. A stale entry, or one from another context, reports
+    /// nothing.
+    fn traced_edge(&mut self, key: ContextKey);
+
     /// Treats `word` as a possible object address, marking it only if it is
     /// the start of a live slot. Default: ignore.
     fn maybe_edge(&mut self, _word: usize) {}
-}
 
-/// Sink that records edges instead of marking. Used by the verifiers, which
-/// skip conservative words.
-pub(crate) struct EdgeCollector {
-    pub(crate) out: Vec<NonNull<u8>>,
-}
-
-impl EdgeCollector {
-    pub(crate) fn new() -> Self {
-        Self { out: Vec::new() }
+    /// The context whose heap this sink reports into, if it checks.
+    fn heap_id(&self) -> Option<HeapId> {
+        None
     }
 }
 
-impl EdgeSink for EdgeCollector {
+/// The edges of values held outside the heap, innermost last: an embedder
+/// roots a value of any type by pushing its edges and reporting the stack
+/// with [`Tracer::visit_edge_stack`] at each collection. Bound to one
+/// context, checked on every push and visit.
+#[derive(Debug)]
+pub struct EdgeStack {
+    heap: HeapId,
+    edges: Vec<EdgeRepr>,
+}
+
+impl EdgeStack {
+    /// An empty stack for `mc`'s context. It takes the window, not a
+    /// `HeapId`, so a stack is bound only to a heap its caller has open.
+    #[must_use]
+    pub fn new<'gc, M: Mutator<'gc>>(mc: &M) -> Self {
+        Self {
+            heap: mc.window_heap_id(),
+            edges: Vec::new(),
+        }
+    }
+
+    /// Pushes the edges `value` reports, resolving its `TracedRef`s through
+    /// `mc`. Allocates only when the stack grows past its high-water mark.
+    ///
+    /// # Panics
+    ///
+    /// If `mc` belongs to another context than the stack.
+    #[inline]
+    pub fn push<'gc, M: Mutator<'gc>, T: Trace + ?Sized>(&mut self, mc: &M, value: &T) {
+        mc.push_edges(value, self);
+    }
+
+    /// The number of edges held, to [`truncate`](Self::truncate) back to.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Whether no edge is held.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+
+    /// Drops the edges pushed after the stack held `len`.
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        self.edges.truncate(len);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeRepr {
+    /// A `Gc`, or the live referent of a `TracedRef`.
+    Exact(NonNull<u8>),
+    /// A word the value reported conservatively.
+    Conservative(usize),
+}
+
+#[cold]
+#[inline(never)]
+fn foreign_edge_stack() -> ! {
+    panic!("edge stack used in a different GcContext")
+}
+
+/// Sink that records edges instead of marking. Used by the verifiers, which
+/// skip conservative words, and by [`push_edges`], which keeps them.
+pub(crate) struct EdgeCollector<'w, O = Vec<NonNull<u8>>> {
+    pub(crate) out: O,
+    weaks: &'w WeakTable,
+    heap: HeapId,
+}
+
+impl<'w> EdgeCollector<'w> {
+    /// A collector resolving `TracedRef` edges of context `heap` through
+    /// `weaks`.
+    pub(crate) fn new(weaks: &'w WeakTable, heap: HeapId) -> Self {
+        Self {
+            out: Vec::new(),
+            weaks,
+            heap,
+        }
+    }
+}
+
+/// Where an [`EdgeCollector`] records what it is told.
+pub(crate) trait EdgeOut {
+    fn exact(&mut self, ptr: NonNull<u8>);
+    fn conservative(&mut self, _word: usize) {}
+}
+
+impl EdgeOut for Vec<NonNull<u8>> {
+    #[inline]
+    fn exact(&mut self, ptr: NonNull<u8>) {
+        self.push(ptr);
+    }
+}
+
+impl EdgeOut for &mut Vec<EdgeRepr> {
+    #[inline]
+    fn exact(&mut self, ptr: NonNull<u8>) {
+        self.push(EdgeRepr::Exact(ptr));
+    }
+
+    #[inline]
+    fn conservative(&mut self, word: usize) {
+        self.push(EdgeRepr::Conservative(word));
+    }
+}
+
+impl<O: EdgeOut> EdgeSink for EdgeCollector<'_, O> {
     #[inline]
     fn edge(&mut self, ptr: NonNull<u8>) {
-        self.out.push(ptr);
+        self.out.exact(ptr);
+    }
+
+    #[inline]
+    fn traced_edge(&mut self, key: ContextKey) {
+        if let Some(ptr) = key.resolve(self.weaks, self.heap) {
+            self.out.exact(ptr);
+        }
+    }
+
+    #[inline]
+    fn maybe_edge(&mut self, word: usize) {
+        self.out.conservative(word);
+    }
+
+    #[inline]
+    fn heap_id(&self) -> Option<HeapId> {
+        Some(self.heap)
+    }
+}
+
+/// Pushes the edges `value` reports onto `stack`, resolving `TracedRef`
+/// edges of context `heap` through `weaks`. Backs [`EdgeStack::push`].
+#[inline]
+pub(crate) fn push_edges<T: Trace + ?Sized>(
+    value: &T,
+    weaks: &WeakTable,
+    heap: HeapId,
+    stack: &mut EdgeStack,
+) {
+    if heap != stack.heap {
+        foreign_edge_stack();
+    }
+    let mut sink = EdgeCollector {
+        out: &mut stack.edges,
+        weaks,
+        heap,
+    };
+    value.trace(&mut Tracer::new(&mut sink));
+}
+
+/// Words stored as plain bytes, aligned for `usize`: memory the collector
+/// has no `Trace` impl for, for the conservative-scan tests.
+#[cfg(test)]
+#[repr(C)]
+pub(crate) struct OpaqueWords<const N: usize> {
+    _align: [usize; 0],
+    bytes: [[u8; core::mem::size_of::<usize>()]; N],
+}
+
+#[cfg(test)]
+impl<const N: usize> OpaqueWords<N> {
+    pub(crate) fn new(words: [usize; N]) -> Self {
+        Self {
+            _align: [],
+            bytes: words.map(usize::to_ne_bytes),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.bytes.as_flattened()
     }
 }

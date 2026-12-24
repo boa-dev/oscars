@@ -1,4 +1,4 @@
-//! Persistent roots that outlive a mutation window.
+//! Persistent roots that outlive a mutation window, and [`TracedRef`].
 //!
 //! A heap object's type names the window lifetime `'gc`, so a root naming it
 //! directly could never leave the window.
@@ -10,10 +10,12 @@
 //!   freely — into a struct field, across windows, into an embedder.
 //! - [`RootHandle`] is the same registration with the type erased. Each
 //!   collector's typed `Root<'gc, T>` (from `MutationContext::root`) wraps
-//!   one, for an embedder (Boa's rooted `JsObject<T>`); `Root::erase` gives
-//!   it back.
+//!   one, for an embedder in a detached window (Boa's rooted
+//!   `JsObject<T>`); `Root::erase` gives it back.
 //!
-//! Both are owning: cloning registers a new entry, dropping removes it.
+//! Both are owning: cloning registers a new entry, dropping removes it. An
+//! entry can be [pinned](RootHandle::pin) while the embedder holds a borrow
+//! into the object.
 //!
 //! A handle may outlive its `GcContext`: dropping it is then safe, and
 //! reading through it panics.
@@ -26,23 +28,50 @@ use rust_alloc::rc::Rc;
 use rust_alloc::vec::Vec;
 
 use super::id::HeapId;
-use super::trace::GcPointer;
 use super::trace::sealed::FromEdge;
+use super::trace::{Finalize, GcPointer, Trace, Tracer};
+use super::weak_table::ContextKey;
 
 /// A collector's mutation window, as the shared handles take it: the
 /// `MutationContext` of `windowed`. Sealed.
 pub trait Mutator<'gc>: sealed::Window {
     /// The collector's handle, `Gc<'gc, T>`.
     type Gc<T>: GcPointer + FromEdge;
+    /// The collector's typed root, `Root<'gc, T>`.
+    type Root<T>: sealed::FromHandle;
 }
 
 pub(crate) mod sealed {
-    use super::HeapId;
+    use core::cell::RefCell;
+    use core::ptr::NonNull;
+
+    use rust_alloc::rc::Rc;
+
+    use super::{HeapId, RootHandle, RootTable};
+    use crate::collectors::traced::trace::{EdgeStack, Trace};
+    use crate::collectors::traced::weak_table::WeakKey;
 
     /// What the shared handles read through a window.
     pub trait Window {
         /// The owning context's id.
         fn window_heap_id(&self) -> HeapId;
+
+        /// The owning context's root table.
+        fn root_table(&self) -> &Rc<RefCell<RootTable>>;
+
+        /// The weak-table entry `key` names, or `None` once its object was
+        /// collected. Never dereferences the heap.
+        fn weak_entry(&self, key: WeakKey) -> Option<NonNull<u8>>;
+
+        /// Pushes the edges `value` reports onto `stack`, which must belong
+        /// to the owning context.
+        fn push_edges<T: Trace + ?Sized>(&self, value: &T, stack: &mut EdgeStack);
+    }
+
+    /// A collector's typed root, built around a registration.
+    pub trait FromHandle {
+        /// Wraps `handle`, which must root an object of the root's type.
+        fn from_handle(handle: RootHandle) -> Self;
     }
 }
 
@@ -73,6 +102,8 @@ pub trait Rootable: 'static {
 struct RootEntry {
     /// The object's address.
     ptr: NonNull<u8>,
+    /// Live [`RootPin`] guards on this entry.
+    pins: u32,
 }
 
 /// Registered roots. Indices are stable; vacancies are reused.
@@ -96,7 +127,7 @@ impl Default for RootTable {
 
 impl RootTable {
     pub(crate) fn insert(&mut self, ptr: NonNull<u8>) -> usize {
-        let entry = Some(RootEntry { ptr });
+        let entry = Some(RootEntry { ptr, pins: 0 });
         match self.vacant.pop() {
             Some(i) => {
                 self.entries[i] = entry;
@@ -124,6 +155,13 @@ impl RootTable {
             .expect("live root handle must have a table entry")
     }
 
+    /// [`entry`](Self::entry), mutably.
+    fn entry_mut(&mut self, index: usize) -> &mut RootEntry {
+        self.entries[index]
+            .as_mut()
+            .expect("live root handle must have a table entry")
+    }
+
     /// Every registered address.
     pub(crate) fn iter(&self) -> impl Iterator<Item = NonNull<u8>> + '_ {
         self.entries.iter().flatten().map(|entry| entry.ptr)
@@ -131,6 +169,15 @@ impl RootTable {
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len() - self.vacant.len()
+    }
+
+    /// Entries with a live [`RootPin`].
+    pub(crate) fn pinned_len(&self) -> usize {
+        self.entries
+            .iter()
+            .flatten()
+            .filter(|entry| entry.pins > 0)
+            .count()
     }
 
     /// Records that the owning context has destroyed every object.
@@ -233,6 +280,19 @@ impl RootHandle {
         self.heap_id
     }
 
+    /// Pins this entry until the guard drops.
+    ///
+    /// For a borrow into the object (`&T` from a cell) held while the
+    /// embedder may collect. Guards nest; the entry stays pinned until the
+    /// last one drops.
+    #[inline]
+    pub fn pin(&self) -> RootPin<'_> {
+        let mut table = self.table.borrow_mut();
+        let entry = table.entry_mut(self.index);
+        entry.pins = entry.pins.checked_add(1).expect("root pin count overflow");
+        RootPin { root: self }
+    }
+
     /// Registers `gc` in this handle's root table: a new root for another
     /// object of the same context, created without a window. For an
     /// embedder handle that returns a handle it reached through its own
@@ -254,7 +314,7 @@ impl RootHandle {
 }
 
 impl Clone for RootHandle {
-    /// Registers a new entry for the same object. Reads no object,
+    /// Registers a new, unpinned entry for the same object. Reads no object,
     /// so it is allowed after the context has been dropped.
     fn clone(&self) -> Self {
         let ptr = self.table.borrow().entry(self.index).ptr;
@@ -274,6 +334,24 @@ impl core::fmt::Debug for RootHandle {
             .field("heap_id", &self.heap_id)
             .field("index", &self.index)
             .finish()
+    }
+}
+
+/// Keeps a root entry pinned; see [`RootHandle::pin`].
+#[must_use = "the entry is unpinned as soon as the guard drops"]
+pub struct RootPin<'a> {
+    root: &'a RootHandle,
+}
+
+impl Drop for RootPin<'_> {
+    fn drop(&mut self) {
+        self.root.table.borrow_mut().entry_mut(self.root.index).pins -= 1;
+    }
+}
+
+impl core::fmt::Debug for RootPin<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RootPin").field("root", self.root).finish()
     }
 }
 
@@ -336,5 +414,118 @@ impl<F: Rootable> core::fmt::Debug for PersistentRoot<F> {
             .field("heap_id", &self.handle.heap_id)
             .field("index", &self.handle.index)
             .finish()
+    }
+}
+
+/// A strong reference to a `T` stored *inside* a heap object, held as a
+/// weak-table key.
+///
+/// The building block for an embedder's `Traced<T>`: a handle that may live
+/// in class data or closure captures without being a root, so a cycle
+/// through it is still collected.
+///
+/// - **Strong when traced.** Its [`Trace`] impl reports the referent through
+///   [`Tracer::visit_traced`], which marks it like any edge. An owner that
+///   is reachable keeps the referent alive.
+/// - **Checked, not trusted.** A `TracedRef` that nothing traces (one held
+///   in a Rust local, or in an owner that died) is not a root. Its referent
+///   may be collected; the entry's generation then changes, and
+///   [`get_in`](Self::get_in) returns `None` instead of a dangling handle.
+pub struct TracedRef<T> {
+    key: ContextKey,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> TracedRef<T> {
+    #[inline]
+    pub(crate) fn new(key: ContextKey) -> Self {
+        Self {
+            key,
+            _marker: PhantomData,
+        }
+    }
+
+    /// The referent, or `None` if it was collected.
+    ///
+    /// Valid until the next collection, which may move the object.
+    ///
+    /// # Panics
+    ///
+    /// If `mc` belongs to a different context.
+    #[inline]
+    #[must_use]
+    pub fn get_in<'gc, M: Mutator<'gc>>(&self, mc: &M) -> Option<M::Gc<T>> {
+        self.key
+            .get_in(mc, "TracedRef")
+            // SAFETY: the entry names a live `T` (`traced_ref` typed it), and
+            // `get_in` checked that `mc` is its context's window.
+            .map(|ptr| unsafe { FromEdge::from_edge_ptr(ptr) })
+    }
+
+    /// Roots the referent, or `None` if it was collected.
+    ///
+    /// # Panics
+    ///
+    /// If `mc` belongs to a different context.
+    #[inline]
+    pub fn root<'gc, M: Mutator<'gc>>(&self, mc: &M) -> Option<M::Root<T>> {
+        self.key.get_in(mc, "TracedRef").map(|ptr| {
+            sealed::FromHandle::from_handle(RootHandle::new(mc.root_table(), self.key.heap, ptr))
+        })
+    }
+
+    /// The id of the owning context, as `GcContext::heap_id`.
+    #[inline]
+    #[must_use]
+    pub fn heap_id(&self) -> HeapId {
+        self.key.heap
+    }
+
+    #[inline]
+    pub(crate) fn key(&self) -> ContextKey {
+        self.key
+    }
+}
+
+impl<T> Clone for TracedRef<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for TracedRef<T> {}
+
+impl<T> PartialEq for TracedRef<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl<T> Eq for TracedRef<T> {}
+
+impl<T> core::fmt::Debug for TracedRef<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("TracedRef").field(&self.key).finish()
+    }
+}
+
+// SAFETY: the referent is reported through `visit_traced`, which marks it.
+unsafe impl<T> Trace for TracedRef<T> {
+    #[inline]
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        tracer.visit_traced(self);
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool {
+        false
+    }
+}
+
+impl<T> Finalize for TracedRef<T> {
+    fn custom() -> bool {
+        false
     }
 }
