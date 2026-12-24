@@ -1,7 +1,9 @@
-//! The [`Trace`] contract and the tracer handed to
+//! The [`Trace`] contract, the per-type vtable, and the tracer handed to
 //! `Trace` impls.
 
 use core::ptr::NonNull;
+
+use rust_alloc::vec::Vec;
 
 pub use crate::collectors::common::Finalize;
 
@@ -72,6 +74,86 @@ pub unsafe trait Trace {
     }
 }
 
+/// Heap representation of a GC-managed value: the collector's header `H`,
+/// then the value.
+#[repr(C)]
+pub struct GcBox<H, T: ?Sized> {
+    pub(crate) header: H,
+    pub(crate) value: T,
+}
+
+/// Per-type erased operations, stored once in a `static` rather than as
+/// function pointers per object.
+pub(crate) struct VTable {
+    /// Concrete type name, for heap-verifier diagnostics.
+    pub(crate) type_name: fn() -> &'static str,
+    /// The concrete type's id, from `typeid::of`, which is sound for a type
+    /// carrying a branded lifetime; `core::any::TypeId::of` would require
+    /// `T: 'static` and so could not identify `Node<'gc>`. A function rather
+    /// than a value because `typeid::of` is not `const`.
+    pub(crate) type_id: fn() -> core::any::TypeId,
+    pub(crate) trace: unsafe fn(NonNull<u8>, &mut Tracer<'_>),
+    pub(crate) drop_in_place: unsafe fn(NonNull<u8>),
+    /// Whether a dead object is handed to `drop_in_place`.
+    pub(crate) drop_kind: DropKind,
+}
+
+/// When the collector runs a dead object's `drop_in_place`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DropKind {
+    /// No drop glue: a dead object is freed, never dropped.
+    Never,
+    /// `core::mem::needs_drop::<T>()`: always dropped.
+    Always,
+}
+
+impl DropKind {
+    /// `Always` for a type with drop glue, else `Never`.
+    pub(crate) const fn of<T>() -> Self {
+        if core::mem::needs_drop::<T>() {
+            Self::Always
+        } else {
+            Self::Never
+        }
+    }
+
+    /// Whether a dead object of this kind is handed to `drop_in_place`.
+    #[inline]
+    pub(crate) fn applies(self) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Always => true,
+        }
+    }
+}
+
+impl VTable {
+    /// The vtable of a `GcBox<H, T>`: the collector's header `H` fixes
+    /// where the value sits.
+    pub(crate) const fn of<H, T: Trace + Finalize>() -> &'static VTable {
+        trait HasVTable<H> {
+            const VTABLE: VTable;
+        }
+        impl<H, T: Trace + Finalize> HasVTable<H> for T {
+            const VTABLE: VTable = VTable {
+                type_name: || core::any::type_name::<T>(),
+                type_id: || typeid::of::<T>(),
+                trace: |ptr, tracer| {
+                    // SAFETY: caller guarantees `ptr` is a live `GcBox<H, T>`.
+                    unsafe { &(*ptr.cast::<GcBox<H, T>>().as_ptr()).value }.trace(tracer);
+                },
+                drop_in_place: |ptr| {
+                    // SAFETY: caller guarantees `ptr` is a dead `GcBox<H, T>`,
+                    // dropped once; the slot is not reused until freed.
+                    unsafe { core::ptr::drop_in_place(ptr.cast::<GcBox<H, T>>().as_ptr()) }
+                },
+                drop_kind: DropKind::of::<T>(),
+            };
+        }
+        &<T as HasVTable<H>>::VTABLE
+    }
+}
+
 pub(crate) mod sealed {
     use core::ptr::NonNull;
 
@@ -79,6 +161,14 @@ pub(crate) mod sealed {
     pub trait Edge {
         /// The object's address.
         fn edge_ptr(&self) -> NonNull<u8>;
+    }
+
+    /// Rebuilds a collector's sized handle from an object's address.
+    pub trait FromEdge {
+        /// # Safety
+        /// `ptr` must be a live object of the handle's type, in a context
+        /// the caller's window belongs to.
+        unsafe fn from_edge_ptr(ptr: NonNull<u8>) -> Self;
     }
 }
 
@@ -92,6 +182,13 @@ pub trait GcPointer: sealed::Edge {}
 /// marking, heap verification and teardown share one `Trace` signature.
 pub struct Tracer<'a> {
     pub(crate) sink: &'a mut dyn EdgeSink,
+}
+
+impl<'a> Tracer<'a> {
+    #[inline]
+    pub(crate) fn new(sink: &'a mut dyn EdgeSink) -> Self {
+        Self { sink }
+    }
 }
 
 impl Tracer<'_> {
@@ -128,4 +225,23 @@ pub(crate) trait EdgeSink {
     /// Treats `word` as a possible object address, marking it only if it is
     /// the start of a live slot. Default: ignore.
     fn maybe_edge(&mut self, _word: usize) {}
+}
+
+/// Sink that records edges instead of marking. Used by the verifiers, which
+/// skip conservative words.
+pub(crate) struct EdgeCollector {
+    pub(crate) out: Vec<NonNull<u8>>,
+}
+
+impl EdgeCollector {
+    pub(crate) fn new() -> Self {
+        Self { out: Vec::new() }
+    }
+}
+
+impl EdgeSink for EdgeCollector {
+    #[inline]
+    fn edge(&mut self, ptr: NonNull<u8>) {
+        self.out.push(ptr);
+    }
 }

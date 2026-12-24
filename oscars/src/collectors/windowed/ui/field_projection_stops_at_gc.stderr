@@ -1,0 +1,16 @@
+error[E0308]: mismatched types
+  --> src/collectors/windowed/ui/field_projection_stops_at_gc.rs:23:9
+   |
+23 |         field!(through_gc, Inner, slots).borrow_mut().push(1); // ERROR: a `Gc`, not an `Inner`
+   |         ^^^^^^^----------^^^^^^^^^^^^^^^
+   |         |      |
+   |         |      this expression has type `&oscars::windowed::Write<oscars::windowed::Gc<'_, Inner>>`
+   |         expected `Gc<'_, Inner>`, found `Inner`
+   |
+   = note: expected struct `oscars::windowed::Gc<'_, Inner>`
+              found struct `Inner`
+   = note: this error originates in the macro `field` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider dereferencing to access the inner value using the `Deref` trait
+   |
+23 |         field!(&***through_gc, Inner, slots).borrow_mut().push(1); // ERROR: a `Gc`, not an `Inner`
+   |                ++++

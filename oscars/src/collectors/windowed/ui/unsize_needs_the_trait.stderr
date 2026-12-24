@@ -1,0 +1,18 @@
+error[E0277]: the trait bound `Point: Shape` is not satisfied
+  --> src/collectors/windowed/ui/unsize_needs_the_trait.rs:15:36
+   |
+15 |         let _: Gc<'_, dyn Shape> = unsize!(mc.alloc(Point(1)) => dyn Shape); // ERROR: `Point` is not a `Shape`
+   |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `Shape` is not implemented for `Point`
+  --> src/collectors/windowed/ui/unsize_needs_the_trait.rs:10:1
+   |
+10 | struct Point(u32);
+   | ^^^^^^^^^^^^
+help: this trait has no implementations, consider adding one
+  --> src/collectors/windowed/ui/unsize_needs_the_trait.rs:5:1
+   |
+ 5 | trait Shape {
+   | ^^^^^^^^^^^
+   = note: required for the cast from `*const traced::trace::GcBox<oscars::collectors::windowed::gc::GcHeader, Point>` to `*const traced::trace::GcBox<oscars::collectors::windowed::gc::GcHeader, dyn Shape>`
+   = note: this error originates in the macro `unsize` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1,0 +1,8 @@
+error: lifetime may not live long enough
+ --> src/collectors/windowed/ui/root_cannot_escape_window.rs:7:32
+  |
+7 |     let root = ctx.mutate(|mc| mc.root(mc.alloc(7u32))); // ERROR: the root escapes
+  |                            --- ^^^^^^^^^^^^^^^^^^^^^^^ returning this value requires that `'1` must outlive `'2`
+  |                            | |
+  |                            | return type of closure is Root<'2, u32>
+  |                            has type `MutationContext<'1>`

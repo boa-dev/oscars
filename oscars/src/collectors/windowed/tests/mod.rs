@@ -1,0 +1,48 @@
+use super::GcRefCell;
+use super::*;
+use crate::collectors::config::test_config;
+use core::cell::Cell;
+use oscars::windowed::{Finalize as DFinalize, Trace as DTrace};
+use rust_alloc::rc::Rc;
+use rust_alloc::vec::Vec;
+
+mod basics;
+mod pacing;
+
+include!("../../shared_tests/fixtures.rs");
+
+/// Alone: another collector's same-named types change the expected errors.
+#[test]
+#[cfg(not(any(
+    miri,
+    feature = "mark_sweep_branded",
+    feature = "null_collector_branded"
+)))]
+fn ui() {
+    let t = trybuild::TestCases::new();
+    t.compile_fail("src/collectors/windowed/ui/*.rs");
+}
+
+/// Bytes `f`'s allocations are charged on this heap backend, in a fresh
+/// context.
+fn charge_of(f: impl for<'gc> FnOnce(MutationContext<'gc>)) -> usize {
+    let ctx = GcContext::with_config(test_config());
+    ctx.mutate(f);
+    ctx.allowance.charged()
+}
+
+/// Bytes one [`Leaf`] is charged.
+fn leaf_bytes() -> usize {
+    charge_of(|mc| {
+        let _ = mc.alloc(Leaf(0));
+    })
+}
+
+/// The tests both collectors share, from `collectors/shared_tests/`.
+mod shared {
+    use super::*;
+
+    mod basics {
+        include!("../../shared_tests/basics.rs");
+    }
+}

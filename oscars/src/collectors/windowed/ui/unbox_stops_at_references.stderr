@@ -1,0 +1,5 @@
+error[E0599]: no method named `unbox` found for reference `&oscars::windowed::Write<&std::boxed::Box<oscars::windowed::GcRefCell<Vec<u32>>>>` in the current scope
+  --> src/collectors/windowed/ui/unbox_stops_at_references.rs:11:21
+   |
+11 |         through_ref.unbox().borrow_mut().push(1); // ERROR: behind a reference
+   |                     ^^^^^ method not found in `&oscars::windowed::Write<&std::boxed::Box<oscars::windowed::GcRefCell<Vec<u32>>>>`

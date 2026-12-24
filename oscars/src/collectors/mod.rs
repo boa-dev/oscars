@@ -15,4 +15,11 @@ pub mod null_collector_branded;
 pub mod mark_sweep_branded;
 
 #[cfg(feature = "windowed")]
+pub mod windowed;
+
+#[cfg(feature = "windowed")]
+mod alloc_error;
+#[cfg(feature = "windowed")]
+pub mod config;
+#[cfg(feature = "windowed")]
 pub mod traced;

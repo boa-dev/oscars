@@ -1,0 +1,14 @@
+error[E0521]: borrowed data escapes outside of closure
+  --> src/collectors/windowed/ui/root_get_in_checks_the_window.rs:14:21
+   |
+11 |     a.mutate(|mc_a| {
+   |               ----
+   |               |
+   |               `mc_a` is a reference that is only valid in the closure body
+   |               has type `MutationContext<'1>`
+...
+14 |             let _ = root.get_in(&mc_b); // ERROR: another window's brand
+   |                     ^^^^^^^^^^^^^^^^^^
+   |                     |
+   |                     `mc_a` escapes the closure body here
+   |                     argument requires that `'1` must outlive `'static`
