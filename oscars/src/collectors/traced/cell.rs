@@ -44,7 +44,7 @@ use core::cell::{BorrowError, BorrowMutError, Cell, Ref, RefCell, RefMut};
 use core::ops::{Deref, DerefMut};
 
 use super::barrier::Write;
-use super::trace::{Finalize, Trace, Tracer};
+use super::trace::{Finalize, Relocator, Trace, Tracer};
 
 /// A GC-aware [`RefCell`]. Borrowed mutably through
 /// [`Write<GcRefCell<T>>::borrow_mut`](Write::borrow_mut).
@@ -155,7 +155,17 @@ impl<T: Trace + core::fmt::Debug + ?Sized> core::fmt::Debug for GcRefCell<T> {
 unsafe impl<T: Trace> Trace for GcRefCell<T> {
     #[inline]
     fn trace(&self, tracer: &mut Tracer<'_>) {
-        self.inner.borrow().trace(tracer);
+        tracer.trace_child(&*self.inner.borrow());
+    }
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+        relocator.relocate_child(self.inner.get_mut());
     }
 
     #[inline]
@@ -252,7 +262,17 @@ unsafe impl<T: Trace> Trace for GcCell<T> {
     #[inline]
     fn trace(&self, tracer: &mut Tracer<'_>) {
         // SAFETY: tracing never runs while a `&mut` to the contents exists.
-        unsafe { &*self.0.as_ptr() }.trace(tracer);
+        tracer.trace_child(unsafe { &*self.0.as_ptr() });
+    }
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+        relocator.relocate_child(self.0.get_mut());
     }
 
     #[inline]

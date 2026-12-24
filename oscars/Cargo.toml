@@ -38,6 +38,10 @@ required-features = ["mark_sweep2"]
 [features]
 default = ["mark_sweep"]
 std = []
+# Count conservative-scan candidates, matches and redundant matches.
+scan-stats = ["std"]
+# Fragmentation, page occupancy, edge locality and pause timing per collection.
+heap-stats = ["std"]
 mark_sweep = []
 mark_sweep2 = ["mark_sweep"]
 mark_sweep_branded = ["mark_sweep"]

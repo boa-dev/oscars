@@ -12,7 +12,7 @@ fn cow_finalizes_only_an_owned_value() {
         let _ = mc.alloc(rust_alloc::borrow::Cow::<Tracked>::Owned(Tracked));
         let _ = mc.alloc(rust_alloc::borrow::Cow::Borrowed(&SHARED));
     });
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(take_field_finalizers(), 1);
 }
 
@@ -24,7 +24,7 @@ fn new_cyclic_objects_keep_their_finalize_flag() {
     ctx.mutate(|mc| {
         let _ = mc.new_cyclic(|_| Tracked);
     });
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(take_field_finalizers(), 1);
 }
 

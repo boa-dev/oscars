@@ -188,6 +188,16 @@ impl WeakTable {
     pub(crate) fn live_entries(&self) -> usize {
         self.entries.len() - self.vacant.len()
     }
+
+    /// Retargets every entry whose object moved. Generations are kept: the
+    /// object is the same, only its address changed.
+    pub(crate) fn relocate(&mut self, forward: impl Fn(NonNull<u8>) -> Option<NonNull<u8>>) {
+        for ptr in self.entries.iter_mut().filter_map(|slot| slot.ptr.as_mut()) {
+            if let Some(new) = forward(*ptr) {
+                *ptr = new;
+            }
+        }
+    }
 }
 
 /// A slot reserved by `new_cyclic` while its value is built: its key

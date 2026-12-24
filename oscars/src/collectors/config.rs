@@ -9,17 +9,24 @@ use core::num::NonZeroUsize;
 
 use rust_alloc::string::String;
 
+use super::membalancer::Tuning;
+
 /// How a context collects and which diagnostics it runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GcConfig {
     /// After marking, check that every edge out of a marked object reaches
-    /// a marked object; panics naming the types. Catches a `Trace` impl
-    /// that misses a field. Costs a trace of the heap per check.
+    /// a marked object, and after a compaction that every edge reaches a
+    /// live one; panics naming the types. Catches a `Trace` impl that
+    /// misses a field. Costs a trace of the heap per check.
     /// `OSCARS_VERIFY_HEAP=1`.
     pub verify_heap: bool,
-    /// Keep dead objects allocated and stamped, so a stale handle panics
-    /// naming the type instead of reading recycled memory.
+    /// Keep dead or moved objects allocated and stamped, so a stale handle
+    /// panics naming the type instead of reading recycled memory.
     pub poison: Poison,
+    /// `c`, the heap-limit rule's tuning constant. Read only with `std`:
+    /// without a clock the limit is twice the live bytes.
+    /// `OSCARS_MEMBALANCER_C=<c>`.
+    pub tuning: Tuning,
     /// `windowed`: bytes per slab (`mempool3`); the block heaps size their
     /// blocks themselves.
     /// `OSCARS_PAGE_SIZE=<bytes>`.
@@ -27,18 +34,20 @@ pub struct GcConfig {
 }
 
 impl Default for GcConfig {
-    /// No diagnostics, 64 KiB slabs.
+    /// No diagnostics, [`Tuning::DEFAULT`], 64 KiB slabs.
     fn default() -> Self {
         Self {
             verify_heap: false,
             poison: Poison::Off,
+            tuning: Tuning::DEFAULT,
             page_size: DEFAULT_PAGE_SIZE,
         }
     }
 }
 
 /// 64 KiB, `windowed`'s default slab. Smaller than `mempool3`'s 256 KiB
-/// because a slab is only reclaimable when fully empty.
+/// because a slab is only reclaimable when fully empty, and pinned objects
+/// can keep a slab from emptying even under compaction.
 pub const DEFAULT_PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(65_536).unwrap();
 
 /// What a collection keeps allocated so that stale handles are caught.
@@ -48,8 +57,14 @@ pub enum Poison {
     /// Free everything: dead slots are reused.
     #[default]
     Off,
-    /// Keep every swept object, stamped freed, so a use after free names
-    /// the dead type. `OSCARS_POISON_FREED=1`.
+    /// Keep the old copy of every object compaction or evacuation moves,
+    /// stamped moved, so a handle never reported to the collector panics on
+    /// its next dereference. Swept objects are still freed, so pages empty
+    /// and compaction keeps running. `OSCARS_POISON_MOVED=1`.
+    Moved,
+    /// [`Moved`](Self::Moved), and keep every swept object too, stamped
+    /// freed, so a use after free names the dead type.
+    /// `OSCARS_POISON_FREED=1`.
     Freed,
 }
 
@@ -59,6 +74,26 @@ impl Poison {
     pub fn keeps_freed(self) -> bool {
         self == Self::Freed
     }
+
+    /// The old copies of moved objects stay allocated.
+    #[must_use]
+    pub fn keeps_moved(self) -> bool {
+        self != Self::Off
+    }
+}
+
+/// What requests a collection; see `GcContext::set_collect_trigger`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CollectTrigger {
+    /// The collector's own rule: `windowed`'s heap limit.
+    #[default]
+    CollectorRule,
+    /// This many bytes allocated since the last collection. A small value
+    /// such as 8192 is a stress run.
+    EveryBytes(NonZeroUsize),
+    /// Nothing but an explicit request, which separates "collector frees
+    /// live data" from "integration bug".
+    Never,
 }
 
 /// A configuration variable that does not parse.
@@ -86,8 +121,10 @@ impl core::error::Error for ConfigError {}
 
 impl GcConfig {
     /// The default config with every `OSCARS_*` variable that is set
-    /// applied: `OSCARS_VERIFY_HEAP`, `OSCARS_POISON_FREED` (`1` turns each
-    /// on, `0` leaves it off) and `OSCARS_PAGE_SIZE=<bytes>` (positive).
+    /// applied: `OSCARS_VERIFY_HEAP`, `OSCARS_POISON_MOVED`,
+    /// `OSCARS_POISON_FREED` (`1` turns each on, `0` leaves it off),
+    /// `OSCARS_MEMBALANCER_C=<c>` and `OSCARS_PAGE_SIZE=<bytes>`
+    /// (positive). `OSCARS_POISON_FREED` wins over `OSCARS_POISON_MOVED`.
     ///
     /// # Errors
     ///
@@ -122,9 +159,22 @@ impl GcConfig {
         config.verify_heap = flag("OSCARS_VERIFY_HEAP", false)?;
         config.poison = if flag("OSCARS_POISON_FREED", false)? {
             Poison::Freed
+        } else if flag("OSCARS_POISON_MOVED", false)? {
+            Poison::Moved
         } else {
             Poison::Off
         };
+        if let Some(v) = var("OSCARS_MEMBALANCER_C") {
+            config.tuning = v
+                .parse()
+                .ok()
+                .and_then(Tuning::new)
+                .ok_or_else(|| ConfigError {
+                    var: "OSCARS_MEMBALANCER_C",
+                    value: v,
+                    expected: "a positive, finite number",
+                })?;
+        }
         if let Some(v) = var("OSCARS_PAGE_SIZE") {
             config.page_size = Self::parse_page_size("OSCARS_PAGE_SIZE", v)?;
         }
@@ -184,7 +234,8 @@ mod tests {
         assert_eq!(GcConfig::from_vars(vars(&[])), Ok(GcConfig::default()));
         let config = GcConfig::from_vars(vars(&[
             ("OSCARS_VERIFY_HEAP", "1"),
-            ("OSCARS_POISON_FREED", "1"),
+            ("OSCARS_POISON_MOVED", "1"),
+            ("OSCARS_MEMBALANCER_C", "0.5"),
             ("OSCARS_PAGE_SIZE", "4096"),
         ]))
         .unwrap();
@@ -192,10 +243,17 @@ mod tests {
             config,
             GcConfig {
                 verify_heap: true,
-                poison: Poison::Freed,
+                poison: Poison::Moved,
+                tuning: Tuning::new(0.5).unwrap(),
                 page_size: NonZeroUsize::new(4096).unwrap(),
             }
         );
+        let config = GcConfig::from_vars(vars(&[
+            ("OSCARS_POISON_MOVED", "1"),
+            ("OSCARS_POISON_FREED", "1"),
+        ]))
+        .unwrap();
+        assert_eq!(config.poison, Poison::Freed);
     }
 
     /// A value that does not parse is an error naming the variable and the
@@ -205,6 +263,8 @@ mod tests {
         for (var, value) in [
             ("OSCARS_VERIFY_HEAP", "yes"),
             ("OSCARS_POISON_FREED", "true"),
+            ("OSCARS_MEMBALANCER_C", "0"),
+            ("OSCARS_MEMBALANCER_C", "fast"),
             ("OSCARS_PAGE_SIZE", "0"),
             ("OSCARS_PAGE_SIZE", "4k"),
         ] {

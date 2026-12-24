@@ -13,9 +13,10 @@
 //!   one, for an embedder in a detached window (Boa's rooted
 //!   `JsObject<T>`); `Root::erase` gives it back.
 //!
-//! Both are owning: cloning registers a new entry, dropping removes it. An
-//! entry can be [pinned](RootHandle::pin) while the embedder holds a borrow
-//! into the object.
+//! Both are owning: cloning registers a new entry, dropping removes it. The
+//! table holds each object's current address, and relocation rewrites it, so
+//! a rooted object may move. An entry can be [pinned](RootHandle::pin) while
+//! the embedder holds a borrow into the object, so it stays put.
 //!
 //! A handle may outlive its `GcContext`: dropping it is then safe, and
 //! reading through it panics.
@@ -100,9 +101,10 @@ pub trait Rootable: 'static {
 /// One registered root.
 #[derive(Clone, Copy)]
 struct RootEntry {
-    /// The object's address.
+    /// The object's current address; relocation rewrites it.
     ptr: NonNull<u8>,
-    /// Live [`RootPin`] guards on this entry.
+    /// Live [`RootPin`] guards on this entry. While non-zero, marking pins
+    /// the object, so relocation leaves it where it is.
     pins: u32,
 }
 
@@ -162,9 +164,12 @@ impl RootTable {
             .expect("live root handle must have a table entry")
     }
 
-    /// Every registered address.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = NonNull<u8>> + '_ {
-        self.entries.iter().flatten().map(|entry| entry.ptr)
+    /// Every registered address, with whether its entry is pinned.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (NonNull<u8>, bool)> + '_ {
+        self.entries
+            .iter()
+            .flatten()
+            .map(|entry| (entry.ptr, entry.pins > 0))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -178,6 +183,15 @@ impl RootTable {
             .flatten()
             .filter(|entry| entry.pins > 0)
             .count()
+    }
+
+    /// Retargets every entry whose object moved.
+    pub(crate) fn relocate(&mut self, forward: impl Fn(NonNull<u8>) -> Option<NonNull<u8>>) {
+        for entry in self.entries.iter_mut().flatten() {
+            if let Some(new) = forward(entry.ptr) {
+                entry.ptr = new;
+            }
+        }
     }
 
     /// Records that the owning context has destroyed every object.
@@ -205,14 +219,16 @@ fn foreign_heap() -> ! {
 #[cold]
 #[inline(never)]
 pub(crate) fn foreign_object() -> ! {
-    panic!("handle to an object that is not live in this GcContext (another context's, or freed)")
+    panic!(
+        "handle to an object that is not live in this GcContext (another context's, or freed or moved)"
+    )
 }
 
 /// A type-erased root: one root-table entry, owned.
 ///
 /// Created by `MutationContext::root_erased`. Keeps its object alive across
-/// collections and windows. [`get`](Self::get) returns the object's
-/// address.
+/// collections and windows, and tracks it when relocation moves it.
+/// [`get`](Self::get) returns the object's *current* address.
 ///
 /// `Clone` registers a new entry for the same object and `Drop` removes
 /// this one, so the object dies only after its last handle is dropped.
@@ -280,7 +296,8 @@ impl RootHandle {
         self.heap_id
     }
 
-    /// Pins this entry until the guard drops.
+    /// Pins this entry until the guard drops: every collection in the
+    /// meantime marks the object pinned, so relocation does not move it.
     ///
     /// For a borrow into the object (`&T` from a cell) held while the
     /// embedder may collect. Guards nest; the entry stays pinned until the
@@ -291,6 +308,14 @@ impl RootHandle {
         let entry = table.entry_mut(self.index);
         entry.pins = entry.pins.checked_add(1).expect("root pin count overflow");
         RootPin { root: self }
+    }
+
+    /// Whether a [`RootPin`] on this entry is alive.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.table.borrow().entry(self.index).pins > 0
     }
 
     /// Registers `gc` in this handle's root table: a new root for another
@@ -427,6 +452,9 @@ impl<F: Rootable> core::fmt::Debug for PersistentRoot<F> {
 /// - **Strong when traced.** Its [`Trace`] impl reports the referent through
 ///   [`Tracer::visit_traced`], which marks it like any edge. An owner that
 ///   is reachable keeps the referent alive.
+/// - **Relocated by the table.** Relocation rewrites the weak table, so the
+///   owner has nothing to rewrite: it is [relocatable](Trace::is_relocatable)
+///   and never pins its referent.
 /// - **Checked, not trusted.** A `TracedRef` that nothing traces (one held
 ///   in a Rust local, or in an owner that died) is not a root. Its referent
 ///   may be collected; the entry's generation then changes, and
@@ -512,10 +540,17 @@ impl<T> core::fmt::Debug for TracedRef<T> {
 }
 
 // SAFETY: the referent is reported through `visit_traced`, which marks it.
+// The edge lives in the weak table, which relocation rewrites itself, so
+// `relocate` has nothing to do and the referent is never pinned.
 unsafe impl<T> Trace for TracedRef<T> {
     #[inline]
     fn trace(&self, tracer: &mut Tracer<'_>) {
         tracer.visit_traced(self);
+    }
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
     }
 
     #[inline]

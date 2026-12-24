@@ -20,26 +20,26 @@ impl Rootable for FieldOwnerFamily {
 }
 
 /// A dead object's fields are finalized, through every container that owns
-/// them by value, in a collection, whether or not the object survived an
-/// earlier collection, and at teardown.
+/// them by value, in a compacting and in a plain collection, whether or not
+/// the object survived an earlier collection, and at teardown.
 #[test]
 fn field_finalizers_run_on_every_collection_and_teardown() {
     take_field_finalizers();
     let mut ctx = GcContext::with_config(test_config());
     alloc_owners(&ctx, 3);
-    ctx.collect();
-    assert_eq!(take_field_finalizers(), 3 * FIELDS_PER_OWNER, "collection");
+    ctx.collect_compacting();
+    assert_eq!(
+        take_field_finalizers(),
+        3 * FIELDS_PER_OWNER,
+        "compacting collection"
+    );
 
     // Survives a collection rooted, then dies.
     let root = ctx.mutate(|mc| mc.root_persistent::<FieldOwnerFamily>(mc.alloc(new_owner())));
     ctx.collect();
     drop(root);
     ctx.collect();
-    assert_eq!(
-        take_field_finalizers(),
-        FIELDS_PER_OWNER,
-        "survived a collection"
-    );
+    assert_eq!(take_field_finalizers(), FIELDS_PER_OWNER, "plain collection");
 
     alloc_owners(&ctx, 2);
     drop(ctx);
@@ -49,15 +49,27 @@ fn field_finalizers_run_on_every_collection_and_teardown() {
 /// Every finalizer, a field's included, runs before any object is dropped:
 /// a field finalizer that reads another dead object's Rust-owned storage
 /// (Boa's map-iterator lock unlocking its map) finds it intact, on a cycle
-/// and with the map allocated first, in a collection and at teardown. The
-/// lock's `Drop` runs after the map is gone and does nothing.
+/// and with the map allocated first, in a compacting collection, a plain
+/// collection and at teardown. The lock's `Drop` runs after the map is gone
+/// and does nothing.
 #[test]
 fn field_finalizer_sees_another_dead_objects_storage_intact() {
     take_unlocks();
     let mut ctx = GcContext::with_config(test_config());
     build_locked_map_cycle(&ctx);
+    ctx.collect_compacting();
+    assert_eq!(
+        take_unlocks(),
+        ["unlocked an intact map"],
+        "compacting collection"
+    );
+    build_locked_map_cycle(&ctx);
     ctx.collect();
-    assert_eq!(take_unlocks(), ["unlocked an intact map"], "collection");
+    assert_eq!(
+        take_unlocks(),
+        ["unlocked an intact map"],
+        "plain collection"
+    );
     assert_eq!(ctx.live_count(), 0);
     build_locked_map_cycle(&ctx);
     drop(ctx);
@@ -166,11 +178,12 @@ impl Finalize for Reviver<'_> {
     }
 }
 
-/// A finalizer that stores a dead object into a live one revives it,
-/// whether or not the live object survived an earlier collection.
+/// A finalizer that stores a dead object into a live one revives it, in a
+/// plain and in a compacting collection, whether or not the live object
+/// survived an earlier collection.
 #[test]
 fn a_finalizer_revives_the_object_it_stores_in_a_live_one() {
-    for old_keeper in [false, true] {
+    for (compacting, old_keeper) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut ctx = GcContext::with_config(test_config());
         let keeper =
             ctx.mutate(|mc| mc.root_persistent::<KeeperFamily>(mc.alloc(GcRefCell::new(None))));
@@ -184,7 +197,11 @@ fn a_finalizer_revives_the_object_it_stores_in_a_live_one() {
                 victim,
             });
         });
-        ctx.collect();
+        if compacting {
+            ctx.collect_compacting();
+        } else {
+            ctx.collect();
+        }
         for _ in 0..2 {
             ctx.mutate(|mc| {
                 // These reuse the victim's slot if it was freed.
@@ -192,7 +209,7 @@ fn a_finalizer_revives_the_object_it_stores_in_a_live_one() {
                     let _ = mc.alloc(Leaf(0xDEAD_0000 + i));
                 }
                 let victim = keeper.fetch(&mc).borrow().expect("the finalizer stored it");
-                assert_eq!(victim.0, 1, "old keeper: {old_keeper}");
+                assert_eq!(victim.0, 1, "compacting: {compacting}, old keeper: {old_keeper}");
             });
             ctx.collect();
         }

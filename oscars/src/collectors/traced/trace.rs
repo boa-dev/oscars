@@ -1,5 +1,5 @@
-//! The [`Trace`] contract, the per-type vtable, and the tracer handed to
-//! `Trace` impls.
+//! The [`Trace`] contract, the per-type vtable, and the tracer and relocator
+//! handed to `Trace` impls.
 
 use core::ptr::NonNull;
 
@@ -11,12 +11,22 @@ use super::weak_table::{ContextKey, WeakTable};
 
 pub use crate::collectors::common::Finalize;
 
-/// Marks every GC pointer reachable from `self`.
+/// Marks every GC pointer reachable from `self`, and optionally rewrites
+/// them when the collector relocates objects.
 ///
 /// # Safety
 ///
 /// An implementation MUST visit every `Gc` it owns, exactly once. Missing an
 /// edge lets the collector free a reachable object.
+///
+/// Relocation is opt-in. The defaults (`is_relocatable` false, `relocate` a
+/// no-op) are always sound: the collector pins every object this value
+/// points at, so its edges never need rewriting. An implementation that
+/// returns `true` from [`is_relocatable`](Self::is_relocatable) MUST, in
+/// [`relocate`](Self::relocate), hand every `Gc` that `trace` visited outside
+/// a [pin scope](Tracer::pinned) to the [`Relocator`]. Containers get this
+/// right by tracing each owned value with [`Tracer::trace_child`] and
+/// relocating it with [`Relocator::relocate_child`].
 ///
 /// # Finalization and destruction
 ///
@@ -52,8 +62,8 @@ pub use crate::collectors::common::Finalize;
 /// panics. Under `std` each finalizer and `Drop` runs inside
 /// `catch_unwind`, and the first panic resumes once the collection is
 /// complete. Any other panic during a collection, such as one from
-/// [`trace`](Self::trace), aborts the process, as does every panic without
-/// `std`.
+/// [`trace`](Self::trace) or [`relocate`](Self::relocate), aborts the
+/// process, as does every panic without `std`.
 pub unsafe trait Trace {
     /// Visits every directly-owned `Gc`.
     fn trace(&self, tracer: &mut Tracer<'_>);
@@ -94,6 +104,21 @@ pub unsafe trait Trace {
     {
         true
     }
+
+    /// Whether [`relocate`](Self::relocate) rewrites every edge `trace`
+    /// visits outside a pin scope. MUST return the same answer for the same
+    /// value throughout one collection.
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        false
+    }
+
+    /// Rewrites every owned `Gc` to its post-evacuation address.
+    ///
+    /// Called by the collector between windows, only when
+    /// [`is_relocatable`](Self::is_relocatable) is true.
+    #[inline]
+    fn relocate(&mut self, _relocator: &mut Relocator<'_>) {}
 }
 
 /// Heap representation of a GC-managed value: the collector's header `H`,
@@ -115,11 +140,14 @@ pub(crate) struct VTable {
     /// than a value because `typeid::of` is not `const`.
     pub(crate) type_id: fn() -> core::any::TypeId,
     pub(crate) trace: unsafe fn(NonNull<u8>, &mut Tracer<'_>),
+    pub(crate) relocate: unsafe fn(NonNull<u8>, &mut Relocator<'_>),
     /// `Finalize::finalize`, then `Trace::finalize_fields`.
     pub(crate) finalize: unsafe fn(NonNull<u8>),
     pub(crate) drop_in_place: unsafe fn(NonNull<u8>),
     /// Whether a dead object is handed to `drop_in_place`.
     pub(crate) drop_kind: DropKind,
+    /// The box's alignment, so evacuation can place a copy correctly.
+    pub(crate) align: usize,
 }
 
 /// When the collector runs a dead object's `drop_in_place`.
@@ -164,7 +192,14 @@ impl VTable {
                 type_id: || typeid::of::<T>(),
                 trace: |ptr, tracer| {
                     // SAFETY: caller guarantees `ptr` is a live `GcBox<H, T>`.
-                    unsafe { &(*ptr.cast::<GcBox<H, T>>().as_ptr()).value }.trace(tracer);
+                    tracer.trace_child(unsafe { &(*ptr.cast::<GcBox<H, T>>().as_ptr()).value });
+                },
+                relocate: |ptr, relocator| {
+                    // SAFETY: caller guarantees `ptr` is a live `GcBox<H, T>`
+                    // and that nothing else references it during relocation.
+                    relocator.relocate_child(unsafe {
+                        &mut (*ptr.cast::<GcBox<H, T>>().as_ptr()).value
+                    });
                 },
                 finalize: |ptr| {
                     // SAFETY: caller guarantees `ptr` is a `GcBox<H, T>` not yet dropped.
@@ -178,6 +213,7 @@ impl VTable {
                     unsafe { core::ptr::drop_in_place(ptr.cast::<GcBox<H, T>>().as_ptr()) }
                 },
                 drop_kind: DropKind::of::<T>(),
+                align: core::mem::align_of::<GcBox<H, T>>(),
             };
         }
         &<T as HasVTable<H>>::VTABLE
@@ -189,8 +225,16 @@ pub(crate) mod sealed {
 
     /// What the shared tracer needs from a collector's handle.
     pub trait Edge {
+        /// Whether the handle is a thin pointer. Handles to unsized types
+        /// carry metadata the collector cannot rebuild for a new address,
+        /// so their targets are pinned rather than relocated.
+        const THIN: bool;
+
         /// The object's address.
         fn edge_ptr(&self) -> NonNull<u8>;
+
+        /// Points the handle at `ptr`, the object's relocated address.
+        fn set_edge_ptr(&mut self, ptr: NonNull<u8>);
     }
 
     /// Rebuilds a collector's sized handle from an object's address.
@@ -202,8 +246,9 @@ pub(crate) mod sealed {
     }
 }
 
-/// A collector's `Gc` handle, as [`Tracer::visit`] takes it. Sealed:
-/// implemented by the `Gc` of `windowed`.
+/// A collector's `Gc` handle, as [`Tracer::visit`] and
+/// [`Relocator::relocate`] take it. Sealed: implemented by the `Gc` of
+/// `windowed`.
 pub trait GcPointer: sealed::Edge {}
 
 /// The edge tracer handed to [`Trace::trace`].
@@ -212,33 +257,71 @@ pub trait GcPointer: sealed::Edge {}
 /// marking, heap verification and teardown share one `Trace` signature.
 pub struct Tracer<'a> {
     pub(crate) sink: &'a mut dyn EdgeSink,
+    /// Inside a pin scope: every edge reported pins its target.
+    pinning: bool,
 }
 
 impl<'a> Tracer<'a> {
     #[inline]
     pub(crate) fn new(sink: &'a mut dyn EdgeSink) -> Self {
-        Self { sink }
+        Self {
+            sink,
+            pinning: false,
+        }
     }
 }
 
 impl Tracer<'_> {
     /// Reports one outgoing edge.
+    ///
+    /// The target is pinned inside a [pin scope](Self::pinned), and always
+    /// for a handle to an unsized type, whose fat pointer the collector
+    /// cannot rewrite.
     #[inline]
     pub fn visit<P: GcPointer>(&mut self, gc: &P) {
         let ptr = gc.edge_ptr();
         self.sink.edge(ptr);
+        if self.pinning || !P::THIN {
+            self.sink.pin(ptr);
+        }
     }
 
     /// Reports the strong edge a [`TracedRef`] holds: marks its referent, if
     /// it is still alive and belongs to this context.
+    ///
+    /// Never pins, even inside a [pin scope](Self::pinned): the edge lives in
+    /// the weak table, which relocation rewrites itself.
     #[inline]
     pub fn visit_traced<T>(&mut self, traced: &TracedRef<T>) {
         self.sink.traced_edge(traced.key());
     }
 
-    /// Conservatively roots `addr`: marks the object starting exactly there,
-    /// if any. A word that only looks like an address retains its object for
-    /// one cycle; untag tagged pointers first.
+    /// Traces a value `self`'s owner holds, pinning everything it points at
+    /// unless it can relocate its own edges.
+    ///
+    /// Pair with [`Relocator::relocate_child`] on the same value.
+    #[inline]
+    pub fn trace_child<T: Trace + ?Sized>(&mut self, child: &T) {
+        if self.pinning || child.is_relocatable() {
+            child.trace(self);
+        } else {
+            self.pinned(|tracer| child.trace(tracer));
+        }
+    }
+
+    /// Runs `f` with every edge it reports pinned, so nothing it points at
+    /// moves. Use it for edges `relocate` cannot rewrite: keys of a hash
+    /// map, contents shared through an `Rc`.
+    #[inline]
+    pub fn pinned(&mut self, f: impl FnOnce(&mut Self)) {
+        let was = core::mem::replace(&mut self.pinning, true);
+        f(self);
+        self.pinning = was;
+    }
+
+    /// Conservatively roots `addr`: marks and pins the object starting
+    /// exactly there, if any. A word that only looks like an address retains
+    /// its object for one cycle; untag tagged pointers first.
     #[inline]
     pub fn visit_conservative_word(&mut self, addr: usize) {
         self.sink.maybe_edge(addr);
@@ -255,7 +338,9 @@ impl Tracer<'_> {
         }
     }
 
-    /// Reports every edge `stack` holds.
+    /// Reports every edge `stack` holds, pinning its target: the embedder
+    /// holding the values they came from keeps copies the collector cannot
+    /// rewrite.
     ///
     /// # Panics
     ///
@@ -272,7 +357,10 @@ impl Tracer<'_> {
         }
         for &edge in &stack.edges {
             match edge {
-                EdgeRepr::Exact(ptr) => self.sink.edge(ptr),
+                EdgeRepr::Exact(ptr) => {
+                    self.sink.edge(ptr);
+                    self.sink.pin(ptr);
+                }
                 EdgeRepr::Conservative(word) => self.sink.maybe_edge(word),
             }
         }
@@ -291,9 +379,86 @@ pub(crate) trait EdgeSink {
     /// the start of a live slot. Default: ignore.
     fn maybe_edge(&mut self, _word: usize) {}
 
+    /// Records that `ptr`'s object must not move this cycle. Default: ignore.
+    fn pin(&mut self, _ptr: NonNull<u8>) {}
+
     /// The context whose heap this sink reports into, if it checks.
     fn heap_id(&self) -> Option<HeapId> {
         None
+    }
+}
+
+/// The edge rewriter handed to [`Trace::relocate`].
+pub struct Relocator<'a> {
+    pub(crate) forwarding: &'a dyn Forwarding,
+}
+
+impl Relocator<'_> {
+    /// Points `gc` at its object's new address, if the object moved.
+    ///
+    /// # Panics
+    /// If the object moved and `gc` is a handle to an unsized type, whose
+    /// target the tracer pinned: that `Trace` impl relocates an edge it
+    /// did not trace.
+    #[inline]
+    pub fn relocate<P: GcPointer>(&mut self, gc: &mut P) {
+        if let Some(new) = self.forwarding.forward(gc.edge_ptr()) {
+            gc.set_edge_ptr(new);
+        }
+    }
+
+    /// Relocates a value its owner holds, if it relocates its own edges.
+    ///
+    /// Pair with [`Tracer::trace_child`] on the same value.
+    #[inline]
+    pub fn relocate_child<T: Trace + ?Sized>(&mut self, child: &mut T) {
+        if child.is_relocatable() {
+            child.relocate(self);
+        }
+    }
+
+    /// The post-evacuation address of the object at `ptr`, or `ptr` itself
+    /// if it did not move. For embedders that store heap addresses in their
+    /// own encoding, e.g. a NaN-boxed value.
+    #[inline]
+    #[must_use]
+    pub fn forward(&self, ptr: NonNull<u8>) -> NonNull<u8> {
+        self.forwarding.forward(ptr).unwrap_or(ptr)
+    }
+}
+
+/// Where evacuated objects went: old address to new.
+pub(crate) trait Forwarding {
+    fn forward(&self, ptr: NonNull<u8>) -> Option<NonNull<u8>>;
+}
+
+/// The embedder's roots of a compacting safepoint collection: traced (then
+/// whatever `pinned` reports, pinned) and, once objects have moved,
+/// relocated in place. The two closures share one `&mut` through the cell,
+/// so the caller lists its roots once.
+pub(crate) struct CompactingRoots<'r, R: ?Sized>(core::cell::Cell<Option<&'r mut R>>);
+
+impl<'r, R: Trace + ?Sized> CompactingRoots<'r, R> {
+    pub(crate) fn new(roots: &'r mut R) -> Self {
+        Self(core::cell::Cell::new(Some(roots)))
+    }
+
+    /// The mark phase's root closure.
+    pub(crate) fn trace<'s>(
+        &'s self,
+        pinned: impl FnOnce(&mut Tracer<'_>) + 's,
+    ) -> impl FnOnce(&mut Tracer<'_>) + 's {
+        move |tracer| {
+            let roots = self.0.take().expect("roots are traced once");
+            tracer.trace_child(&*roots);
+            self.0.set(Some(roots));
+            tracer.pinned(pinned);
+        }
+    }
+
+    /// The compaction's relocation closure.
+    pub(crate) fn relocate(&self) -> impl FnOnce(&mut Relocator<'_>) + '_ {
+        move |relocator| relocator.relocate_child(self.0.take().expect("roots relocated once"))
     }
 }
 
