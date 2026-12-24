@@ -312,6 +312,10 @@ impl RootHandle {
 
     /// Whether a [`RootPin`] on this entry is alive.
     #[cfg(test)]
+    #[cfg_attr(
+        feature = "immix",
+        allow(dead_code, reason = "its tests need a moving heap")
+    )]
     #[inline]
     #[must_use]
     pub(crate) fn is_pinned(&self) -> bool {

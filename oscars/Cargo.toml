@@ -54,6 +54,9 @@ mark_sweep_branded = ["mark_sweep"]
 null_collector = ["mark_sweep"]
 null_collector_branded = ["mark_sweep"]
 windowed = []
+# Back the `windowed` collector with the Immix block allocator
+# (`alloc::immix`) instead of `mempool3`'s size-class slabs. Non-moving.
+immix = ["windowed"]
 thin-vec = ["dep:thin-vec", "mark_sweep"]
 icu = ["dep:icu_locale_core"]
 either = ["dep:either", "mark_sweep"]

@@ -1,6 +1,12 @@
-//! The heap `windowed` allocates from: `mempool3`'s size-class slabs. The
-//! collector is written against [`Heap`]. Allocations go through
-//! [`alloc_layout`], evacuation through [`evacuate`].
+//! The heap `windowed` allocates from. One of two backends:
+//!
+//! - `mempool3`'s size-class slabs, the default;
+//! - the non-moving Immix block allocator (`alloc::immix`), with the
+//!   `immix` feature.
+//!
+//! Both offer the same operations under the same names, so the collector is
+//! written once against [`Heap`]. Allocations go through [`alloc_layout`],
+//! evacuation through [`evacuate`].
 //!
 //! Allocation is split into an inlined fast path, which for a layout known at
 //! compile time folds down to a few loads, a compare and a store, and an
@@ -12,6 +18,7 @@ use core::ptr::NonNull;
 
 use crate::collectors::alloc_error::AllocError;
 
+#[cfg(not(feature = "immix"))]
 mod backend {
     use core::alloc::Layout;
     use core::num::NonZeroUsize;
@@ -496,6 +503,49 @@ mod backend {
         }
     }
 }
+#[cfg(feature = "immix")]
+mod backend {
+    use core::alloc::Layout;
+    use core::ptr::NonNull;
+
+    pub(crate) use crate::alloc::immix::Evacuation;
+    pub use crate::alloc::immix::ImmixAllocError as HeapError;
+
+    pub(crate) type Heap = crate::alloc::immix::ImmixHeap;
+
+    /// Every object's size is rounded up to this. Private in `immix`.
+    const GRANULE: usize = 8;
+
+    /// Immix already gives oversized layouts an allocation of their own.
+    /// Charges the size rounded up to the granule.
+    #[inline]
+    pub(crate) fn alloc_layout(
+        heap: &mut Heap,
+        layout: Layout,
+    ) -> Result<(NonNull<u8>, usize), HeapError> {
+        let ptr = heap.alloc_layout(layout)?;
+        let size = if layout.size() == 0 { 1 } else { layout.size() };
+        Ok((ptr, size.next_multiple_of(GRANULE)))
+    }
+
+    /// Immix keeps no count of live bytes, so this is the bytes it holds
+    /// from the global allocator: blocks with a line in use, the empty
+    /// blocks it keeps for reuse, and large objects. An over-estimate, so
+    /// pacing on this backend lets the heap grow further than it should.
+    pub(crate) fn live_bytes(heap: &Heap) -> usize {
+        heap.heap_size()
+    }
+
+    /// Immix never moves, so no evacuation exists to call this with.
+    pub(crate) fn evacuate(
+        heap: &mut Heap,
+        evacuation: &mut Evacuation,
+        ptr: NonNull<u8>,
+        _align: usize,
+    ) -> Result<NonNull<u8>, HeapError> {
+        heap.evacuate(evacuation, ptr)
+    }
+}
 
 pub(crate) use backend::HeapError;
 pub(crate) use backend::{Evacuation, Heap};
@@ -522,7 +572,7 @@ fn forced_failure() -> Result<(), AllocError> {
 }
 
 /// Claims uninitialised space for `layout`, and returns the bytes it
-/// occupies (header included, rounded up to the slot). Never
+/// occupies (header included, rounded up to the slot or granule). Never
 /// fails for being too large: a layout no size class fits gets an
 /// allocation of its own.
 #[inline(always)]
@@ -532,25 +582,37 @@ pub(crate) fn alloc_layout(
 ) -> Result<(NonNull<u8>, usize), AllocError> {
     #[cfg(test)]
     forced_failure()?;
+    #[cfg(not(feature = "immix"))]
     let claimed = heap.alloc_layout(layout);
+    #[cfg(feature = "immix")]
+    let claimed = backend::alloc_layout(heap, layout);
     claimed.map_err(|err| alloc_error(err, layout))
 }
 
 /// The shared error for `err`, from allocating `layout`.
 #[cold]
 fn alloc_error(err: HeapError, layout: Layout) -> AllocError {
-    match err {
+    #[cfg(not(feature = "immix"))]
+    return match err {
         HeapError::OutOfMemory | HeapError::AllocIdExhausted => AllocError::OutOfMemory,
         HeapError::ObjectTooLarge { size, align } => AllocError::TooLarge { size, align },
         HeapError::LayoutError(_) | HeapError::AlignmentNotPossible => {
             AllocError::too_large(layout)
         }
-    }
+    };
+    #[cfg(feature = "immix")]
+    return match err {
+        HeapError::OutOfMemory => AllocError::OutOfMemory,
+        HeapError::LayoutError(_) => AllocError::too_large(layout),
+    };
 }
 
 /// Bytes of the live objects, counted as [`alloc_layout`] charged them.
 pub(crate) fn live_bytes(heap: &Heap) -> usize {
-    heap.live_bytes()
+    #[cfg(not(feature = "immix"))]
+    return heap.live_bytes();
+    #[cfg(feature = "immix")]
+    return backend::live_bytes(heap);
 }
 
 /// Copies the evacuation source at `ptr`, an object aligned to `align`, and
@@ -561,5 +623,8 @@ pub(crate) fn evacuate(
     ptr: NonNull<u8>,
     align: usize,
 ) -> Result<NonNull<u8>, HeapError> {
-    heap.evacuate(evacuation, ptr, align)
+    #[cfg(not(feature = "immix"))]
+    return heap.evacuate(evacuation, ptr, align);
+    #[cfg(feature = "immix")]
+    return backend::evacuate(heap, evacuation, ptr, align);
 }

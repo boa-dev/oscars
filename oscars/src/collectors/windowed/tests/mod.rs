@@ -9,6 +9,7 @@ use rust_alloc::rc::Rc;
 use rust_alloc::vec::Vec;
 
 mod basics;
+#[cfg(not(feature = "immix"))] // needs a moving heap
 mod compaction;
 mod finalize;
 mod pacing;
@@ -44,6 +45,7 @@ fn leaf_bytes() -> usize {
     })
 }
 
+#[cfg(not(feature = "immix"))]
 fn assert_evacuated_around_pins(ctx: &GcContext) {
     let report = ctx.compactions();
     assert!(
@@ -52,6 +54,11 @@ fn assert_evacuated_around_pins(ctx: &GcContext) {
     );
 }
 
+/// `immix` never moves: on it a pin test checks only that its targets
+/// stay alive.
+#[cfg(feature = "immix")]
+fn assert_evacuated_around_pins(_: &GcContext) {}
+
 /// The tests both collectors share, from `collectors/shared_tests/`.
 mod shared {
     use super::*;
@@ -59,6 +66,7 @@ mod shared {
     mod basics {
         include!("../../shared_tests/basics.rs");
     }
+    #[cfg(not(feature = "immix"))] // needs a moving heap
     mod compaction {
         include!("../../shared_tests/compaction.rs");
     }

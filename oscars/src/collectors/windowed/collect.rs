@@ -143,7 +143,7 @@ impl GcContext {
             Kind::NonMoving
         };
         let _compaction = relocate_roots.and_then(|r| self.compact(&mut heap, r, &held));
-        #[cfg(test)]
+        #[cfg(all(test, not(feature = "immix")))]
         if let Some(report) = &_compaction {
             let mut sum = self.compactions.get();
             sum.moved += report.moved;
