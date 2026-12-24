@@ -9,8 +9,8 @@ fn contexts_are_independent() {
     let mut b = GcContext::with_config(test_config());
     let ra = a.mutate(|mc| mc.root_persistent::<LeafFamily>(mc.alloc(Leaf(1))));
     let rb = b.mutate(|mc| mc.root_persistent::<LeafFamily>(mc.alloc(Leaf(2))));
-    a.collect();
-    b.collect();
+    a.collect_compacting();
+    b.collect_compacting();
     a.mutate(|mc| assert_eq!(ra.fetch(&mc).0, 1));
     b.mutate(|mc| assert_eq!(rb.fetch(&mc).0, 2));
 }
@@ -34,7 +34,7 @@ fn unrooted_allocation_is_reclaimed() {
         let _ = mc.alloc(Noisy(Rc::clone(&drops)));
     });
     assert_eq!(drops.get(), 0, "nothing dropped before a collection");
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 1, "unrooted value must be reclaimed");
     assert_eq!(ctx.live_count(), 0);
 }
@@ -52,6 +52,11 @@ fn poisoned_dead_objects_are_not_counted_live() {
     });
     ctx.collect();
     assert_eq!(ctx.live_count(), 1, "plain");
+    ctx.mutate(|mc| {
+        let _ = mc.alloc(Leaf(3));
+    });
+    ctx.collect_compacting();
+    assert_eq!(ctx.live_count(), 1, "compacting");
     ctx.mutate(|mc| assert_eq!(mc.live_count(), 1));
     drop(root);
 }
@@ -62,11 +67,11 @@ fn rooted_allocation_survives_repeated_collection() {
     let mut ctx = GcContext::with_config(test_config());
     let root =
         ctx.mutate(|mc| mc.root_persistent::<NoisyFamily>(mc.alloc(Noisy(Rc::clone(&drops)))));
-    ctx.collect();
-    ctx.collect();
+    ctx.collect_compacting();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 0, "rooted value must survive");
     drop(root);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 1, "dropping the root makes it collectable");
 }
 
@@ -86,8 +91,8 @@ fn object_graph_is_rooted_across_windows() {
         mc.root_persistent::<NodeFamily>(head)
     });
 
-    ctx.collect();
-    ctx.collect();
+    ctx.collect_compacting();
+    ctx.collect_compacting();
 
     ctx.mutate(|mc| {
         let head = root.fetch(&mc);
@@ -113,7 +118,7 @@ fn cycles_are_reclaimed() {
         *field!(a.write(), Node, next).borrow_mut() = Some(b);
     });
     assert_eq!(ctx.live_count(), 2);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(ctx.live_count(), 0, "unrooted cycle must not leak");
 }
 
@@ -126,11 +131,11 @@ fn a_cloned_root_keeps_its_object_until_the_last_clone_drops() {
     let second = first.clone();
 
     drop(first);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 0, "alive while one root remains");
 
     drop(second);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 1, "dead once the last root goes");
 }
 
@@ -202,7 +207,7 @@ fn an_all_garbage_heap_releases_its_pools() {
         before > 1,
         "precondition: the leaves fill several pools, not {before}"
     );
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(ctx.pool_count(), 0, "all-garbage heap must return memory");
 }
 
@@ -233,7 +238,7 @@ fn derived_trace_visits_fields() {
         mc.root_persistent::<DerivedFamily>(d)
     });
 
-    ctx.collect();
+    ctx.collect_compacting();
 
     ctx.mutate(|mc| {
         let d = root.fetch(&mc);
@@ -273,7 +278,7 @@ fn unsafe_ignore_trace_skips_the_field() {
         )
     });
 
-    ctx.collect();
+    ctx.collect_compacting();
 
     ctx.mutate(|mc| {
         assert_eq!(root.fetch(&mc).kept.0, 1, "traced field survived");
@@ -310,7 +315,7 @@ fn gc_ref_cell_borrows_and_traces() {
         mc.root_persistent::<HolderFamily>(h)
     });
 
-    ctx.collect();
+    ctx.collect_compacting();
 
     ctx.mutate(|mc| {
         let h = root.fetch(&mc);
@@ -375,7 +380,7 @@ fn new_cyclic_result_is_a_normal_object() {
         let _ = mc.new_cyclic(|me| Node2 { me });
     });
     assert_eq!(ctx.live_count(), 1);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(
         ctx.live_count(),
         0,
@@ -384,7 +389,7 @@ fn new_cyclic_result_is_a_normal_object() {
 
     // Rooted: survives, and the self-weak still resolves.
     let root = ctx.mutate(|mc| mc.root_persistent::<Node2Family>(mc.new_cyclic(|me| Node2 { me })));
-    ctx.collect();
+    ctx.collect_compacting();
     ctx.mutate(|mc| {
         assert!(root.fetch(&mc).me.upgrade(&mc).is_some());
     });
@@ -401,7 +406,7 @@ fn new_cyclic_that_panics_releases_its_weak_slot() {
         });
     }));
     assert!(built.is_err(), "precondition: the initialiser panicked");
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(ctx.weak_entry_count(), before, "the reserved slot leaked");
 }
 
@@ -457,12 +462,57 @@ fn explicit_collect_clears_a_pending_request() {
     let mut ctx = GcContext::with_config(test_config());
     ctx.mutate(|mc| mc.request_collect());
     assert!(ctx.collect_requested());
-    ctx.collect();
+    ctx.collect_compacting();
     assert!(
         !ctx.collect_requested(),
         "an explicit collect satisfies the pending request"
     );
     assert!(!ctx.safepoint(), "and the safepoint then does nothing");
+}
+
+/// Heap growth past the threshold requests a collection on its own, so a
+/// long-running loop reclaims memory without the embedder tracking pressure.
+#[test]
+fn heap_growth_requests_a_collection() {
+    let leaf = leaf_bytes();
+    let mut ctx = GcContext::with_config(test_config());
+    ctx.set_collect_trigger(every_bytes(32 * leaf));
+
+    ctx.mutate(|mc| {
+        assert!(!mc.collect_requested(), "quiet to begin with");
+        for i in 0..31u32 {
+            let _ = mc.alloc(Leaf(i));
+        }
+        assert!(!mc.collect_requested(), "still below the threshold");
+        let _ = mc.alloc(Leaf(99));
+        assert!(
+            mc.collect_requested(),
+            "crossing the allocation threshold must request a collection"
+        );
+    });
+
+    assert!(ctx.safepoint(), "and the safepoint services it");
+    assert_eq!(ctx.live_count(), 0, "all of it was garbage");
+}
+
+/// A rooted graph survives a threshold-driven collection, i.e. the automatic
+/// request does not change collection semantics.
+#[test]
+fn automatic_collection_respects_roots() {
+    let mut ctx = GcContext::with_config(test_config());
+    ctx.set_collect_trigger(every_bytes(8 * leaf_bytes()));
+
+    let root = ctx.mutate(|mc| {
+        let kept = mc.root_persistent::<LeafFamily>(mc.alloc(Leaf(7)));
+        for i in 0..64u64 {
+            let _ = mc.alloc(Align64([i; 8]));
+        }
+        kept
+    });
+
+    assert!(ctx.safepoint());
+    ctx.mutate(|mc| assert_eq!(root.fetch(&mc).0, 7, "root survived"));
+    assert_eq!(ctx.live_count(), 1, "only the rooted object remains");
 }
 
 /// Collection from inside a long-lived window, with the caller tracing its
@@ -571,7 +621,7 @@ fn heap_verifier_reports_an_edge_marking_missed() {
             traced: Cell::new(false),
         }))
     });
-    ctx.collect();
+    ctx.collect_compacting();
 }
 
 /// The heap verifier reports an edge to another context's object, which

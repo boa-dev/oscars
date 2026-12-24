@@ -22,7 +22,7 @@
 use core::marker::PhantomData;
 
 use super::gc::{Gc, GcBox};
-use super::{Finalize, MutationContext, Rootable, Trace, Tracer};
+use super::{Finalize, MutationContext, Relocator, Rootable, Trace, Tracer};
 use crate::collectors::traced::mark::EphemeronOps;
 use crate::collectors::traced::weak_table::{ContextKey, WeakTable};
 
@@ -81,10 +81,16 @@ impl<'gc, T: ?Sized> Weak<'gc, T> {
 }
 
 // SAFETY: a weak reference is not an edge; tracing it would defeat its
-// purpose. Reachability of the referent is decided elsewhere.
+// purpose. Reachability of the referent is decided elsewhere, and the weak
+// table entry it names is retargeted by the collector, not through here.
 unsafe impl<T: ?Sized> Trace for Weak<'_, T> {
     #[inline]
     fn trace(&self, _: &mut Tracer<'_>) {}
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
+    }
 
     #[inline]
     fn needs_finalize() -> bool {
@@ -204,13 +210,24 @@ impl<'gc, K: ?Sized, V> Ephemeron<'gc, K, V> {
 //
 // The key is weak by definition. The value must not be marked here either —
 // that is the whole ephemeron rule, applied by the collector's fixpoint pass
-// only once the key is known reachable.
+// only once the key is known reachable. That pass traces the value with
+// `trace_child`, so `relocate` relocating it with `relocate_child` matches.
 //
 // The value is owned inline, so its finalizer runs with the ephemeron's,
 // unless the key died first (`ops_for`).
 unsafe impl<K: ?Sized, V: Trace> Trace for Ephemeron<'_, K, V> {
     #[inline]
     fn trace(&self, _: &mut Tracer<'_>) {}
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+        relocator.relocate_child(&mut self.value);
+    }
 
     #[inline]
     fn run_finalizer(&self) {
@@ -264,7 +281,7 @@ pub(crate) fn ops_for<K: ?Sized, V: Trace>() -> &'static EphemeronOps {
                 // SAFETY: see above.
                 let eph = unsafe { &(*ptr.cast::<GcBox<Ephemeron<'_, K, V>>>().as_ptr()).value };
                 if key_marked(&eph.key, weaks) {
-                    eph.value.trace(tracer);
+                    tracer.trace_child(&eph.value);
                 }
             },
             key: |ptr, weaks| {

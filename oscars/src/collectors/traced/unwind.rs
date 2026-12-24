@@ -3,13 +3,14 @@
 //! A collection runs user code of two kinds. Finalizers and `Drop` run on a
 //! consistent heap: under `std` each runs inside `catch_unwind`, the
 //! collection completes, and then the first panic is resumed
-//! ([`DeferredPanic`]). Everything else (marking, `Trace::trace`, the
-//! collector's own bookkeeping) runs while marks and the remembered set
-//! are half-updated; a panic there would leave the next collection freeing
-//! reachable objects, so it aborts the process instead ([`AbortOnUnwind`]).
-//! Without `std` nothing can be caught, so every panic during a collection
-//! aborts. The exception is a failed check of `verify_heap` after marking:
-//! it reports a heap already broken, and unwinds so a test can expect it.
+//! ([`DeferredPanic`]). Everything else (marking, `Trace::trace`,
+//! `Trace::relocate`, the collector's own bookkeeping) runs while marks,
+//! pins and the remembered set are half-updated; a panic there would leave
+//! the next collection freeing reachable objects, so it aborts the process
+//! instead ([`AbortOnUnwind`]). Without `std` nothing can be caught, so
+//! every panic during a collection aborts. The exception is a failed check
+//! of `verify_heap` after marking: it reports a heap already broken, and
+//! unwinds so a test can expect it.
 
 /// Aborts the process if a panic unwinds past it: dropping it while
 /// unwinding panics again, and a panic during unwinding aborts. Disarmed by

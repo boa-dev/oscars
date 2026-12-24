@@ -21,7 +21,7 @@ fn weak_does_not_retain_and_reports_death() {
         assert!(weak_dropped.is_alive(&mc));
     });
 
-    ctx.collect();
+    ctx.collect_compacting();
 
     ctx.mutate(|mc| {
         assert!(
@@ -43,7 +43,7 @@ fn weak_is_not_fooled_by_weak_table_index_reuse() {
     // unrelated object and the stale handle upgrades to it: an ABA bug.
     let mut ctx = GcContext::with_config(test_config());
     let dead = ctx.mutate(|mc| mc.downgrade_persistent::<LeafFamily>(mc.alloc(Leaf(1))));
-    ctx.collect();
+    ctx.collect_compacting();
 
     // Force the freed weak-table slot to be reissued, by downgrading.
     let fresh = ctx.mutate(|mc| {
@@ -107,7 +107,7 @@ fn conservative_scan_retains_an_object_reachable_only_from_opaque_memory() {
     });
 
     // Without the scan the same object is unreachable and collected.
-    ctx.collect();
+    ctx.collect_compacting();
     ctx.mutate(|mc| {
         assert!(
             weak.upgrade(&mc).is_none(),
@@ -157,8 +157,8 @@ fn ephemeron_value_is_retained_while_the_key_lives() {
         )
     });
 
-    ctx.collect();
-    ctx.collect();
+    ctx.collect_compacting();
+    ctx.collect_compacting();
 
     ctx.mutate(|mc| {
         let eph = pair_root.fetch(&mc).eph;
@@ -184,7 +184,7 @@ fn ephemeron_value_dies_with_an_unreachable_key() {
         )
     });
 
-    ctx.collect();
+    ctx.collect_compacting();
 
     ctx.mutate(|mc| {
         assert!(!weak_key.is_alive(&mc), "unreferenced key collected");
@@ -259,7 +259,7 @@ fn ephemeron_chains_reach_a_fixpoint() {
             )
         });
 
-        ctx.collect();
+        ctx.collect_compacting();
 
         assert_eq!(
             take_field_finalizers(),
@@ -292,7 +292,7 @@ fn dead_ephemerons_are_deregistered() {
         let _ = mc.alloc_ephemeron(key, value);
     });
     assert_eq!(ctx.ephemeron_count(), 1);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(ctx.live_count(), 0);
     assert_eq!(ctx.ephemeron_count(), 0, "registry must not grow forever");
 }
@@ -313,7 +313,7 @@ fn weak_map_lookup_and_removal() {
         )
     });
 
-    ctx.collect();
+    ctx.collect_compacting();
 
     ctx.mutate(|mc| {
         let h = holder.fetch(&mc);
@@ -345,7 +345,7 @@ fn weak_map_entry_dies_with_its_key() {
         )
     });
 
-    ctx.collect();
+    ctx.collect_compacting();
 
     ctx.mutate(|mc| {
         assert!(!weak_key.is_alive(&mc), "map must not retain its key");
@@ -391,7 +391,7 @@ fn weak_set_membership_follows_liveness() {
         )
     });
 
-    ctx.collect();
+    ctx.collect_compacting();
 
     ctx.mutate(|mc| {
         let h = holder.fetch(&mc);
@@ -526,7 +526,7 @@ fn weak_map_tolerates_value_referring_to_key() {
         )
     });
 
-    ctx.collect();
+    ctx.collect_compacting();
 
     ctx.mutate(|mc| {
         assert!(
@@ -539,51 +539,73 @@ fn weak_map_tolerates_value_referring_to_key() {
 }
 
 /// A live ephemeron whose key died loses its value in the collection that
-/// finds the key dead: the value is finalized while the leaf it points at is
-/// intact, then dropped, and never finalized again. Boa's
-/// `FinalizationRegistry` keeps its ephemerons alive and relies on this.
+/// finds the key dead, compacting or not: the value is finalized while the
+/// leaf it points at is intact, then dropped, and never finalized again.
+/// Boa's `FinalizationRegistry` keeps its ephemerons alive and relies on
+/// this.
 #[test]
 fn dead_key_finalizes_and_drops_the_value_of_a_live_ephemeron() {
-    take_watched();
-    let mut ctx = GcContext::with_config(test_config());
-    let (eph, key) = ctx.mutate(|mc| {
-        let key = mc.alloc(Leaf(1));
-        (
-            watched_ephemeron(&mc, key, 7),
-            mc.downgrade_persistent::<LeafFamily>(key),
-        )
-    });
-    ctx.collect();
-    assert_eq!(take_watched(), [("finalize", 7), ("drop", 0)]);
-    ctx.mutate(|mc| {
-        assert!(!key.is_alive(&mc));
-        let eph = eph.fetch(&mc);
-        assert!(eph.value(&mc).is_none());
-        assert!(!eph.has_value(&mc));
-    });
-    drop(eph);
-    ctx.collect();
-    assert_eq!(take_watched(), [], "an emptied ephemeron finalizes nothing");
+    for compacting in [true, false] {
+        take_watched();
+        let mut ctx = GcContext::with_config(test_config());
+        let (eph, key) = ctx.mutate(|mc| {
+            let key = mc.alloc(Leaf(1));
+            (
+                watched_ephemeron(&mc, key, 7),
+                mc.downgrade_persistent::<LeafFamily>(key),
+            )
+        });
+        if compacting {
+            ctx.collect_compacting();
+        } else {
+            ctx.collect();
+        }
+        assert_eq!(
+            take_watched(),
+            [("finalize", 7), ("drop", 0)],
+            "compacting: {compacting}"
+        );
+        ctx.mutate(|mc| {
+            assert!(!key.is_alive(&mc));
+            let eph = eph.fetch(&mc);
+            assert!(eph.value(&mc).is_none());
+            assert!(!eph.has_value(&mc));
+        });
+        drop(eph);
+        ctx.collect();
+        assert_eq!(take_watched(), [], "an emptied ephemeron finalizes nothing");
+    }
 }
 
-/// Nothing in a surviving ephemeron points at what died with its key, nor
-/// does the ephemeron's own death reach the freed leaf. Freed objects stay
+/// Nothing in a surviving ephemeron points at what died with its key:
+/// neither a moving collection, which relocates the ephemeron, nor the
+/// ephemeron's own death reaches the freed leaf. Freed objects stay
 /// allocated and poisoned, so a stale edge panics when dereferenced.
 #[test]
 #[cfg(all(feature = "std", debug_assertions))]
 fn dead_key_leaves_no_dangling_edge_in_a_live_ephemeron() {
-    take_watched();
-    let mut ctx = GcContext::with_config(GcConfig {
-        poison: Poison::Freed,
-        verify_heap: true,
-        ..test_config()
-    });
-    let eph = ctx.mutate(|mc| watched_ephemeron(&mc, mc.alloc(Leaf(1)), 7));
-    ctx.collect();
-    ctx.collect();
-    drop(eph);
-    ctx.collect();
-    assert_eq!(take_watched(), [("finalize", 7), ("drop", 0)]);
+    for compacting in [true, false] {
+        take_watched();
+        let mut ctx = GcContext::with_config(GcConfig {
+            poison: Poison::Freed,
+            verify_heap: true,
+            ..test_config()
+        });
+        let eph = ctx.mutate(|mc| watched_ephemeron(&mc, mc.alloc(Leaf(1)), 7));
+        if compacting {
+            ctx.collect_compacting();
+        } else {
+            ctx.collect();
+        }
+        ctx.collect_compacting();
+        drop(eph);
+        ctx.collect_compacting();
+        assert_eq!(
+            take_watched(),
+            [("finalize", 7), ("drop", 0)],
+            "compacting: {compacting}"
+        );
+    }
 }
 
 /// While the key lives, the value and what it points at stay: no
@@ -604,8 +626,9 @@ fn live_key_keeps_and_traces_the_value() {
             mc.downgrade_persistent::<LeafFamily>(leaf),
         )
     });
+    ctx.collect_compacting();
     ctx.collect();
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(take_watched(), [], "a live key's value was finalized");
     ctx.mutate(|mc| {
         let gc = eph.fetch(&mc);

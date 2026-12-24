@@ -21,14 +21,18 @@ pub(crate) trait MarkBits {
 
     fn is_marked(&self) -> bool;
 
-    /// Freed, but kept mapped by a poison mode.
+    /// Freed or moved away, but kept mapped by a poison mode.
     #[inline]
     fn is_dead(&self) -> bool {
         self.id().is_dead()
     }
 
-    /// Marks the object; whether it was unmarked.
+    /// Marks the object; whether it was unmarked. A first mark this cycle
+    /// also drops the pin a previous cycle left: pins are per cycle.
     fn try_mark(&self) -> bool;
+
+    /// The object must not move this cycle.
+    fn pin(&self);
 }
 
 /// A collector's heap, as marking sees it.
@@ -52,8 +56,66 @@ pub(crate) unsafe fn header<'a, H>(ptr: NonNull<u8>) -> &'a H {
     unsafe { &(*ptr.cast::<GcBox<H, ()>>().as_ptr()).header }
 }
 
+/// Hooks for a collector's per-object bookkeeping during marking. Each
+/// defaults to nothing.
+pub(crate) trait MarkObserver<S> {
+    /// `ptr`, just taken off the worklist, is about to be traced.
+    #[inline]
+    fn tracing(&mut self, _ptr: NonNull<u8>) {}
+
+    /// The value of the ephemeron at `ptr` is about to be traced.
+    #[inline]
+    fn probing(&mut self, _ptr: NonNull<u8>) {}
+
+    /// An edge reached `ptr`; `newly_marked` if this marked it.
+    #[inline]
+    fn reached(&mut self, _space: &S, _ptr: NonNull<u8>, _newly_marked: bool) {}
+}
+
+impl<S> MarkObserver<S> for () {}
+
+/// Conservative-scan accounting: how many words were examined, how many
+/// looked like live objects, and how many of those were already reachable
+/// precisely (so retained nothing extra).
+#[cfg(feature = "scan-stats")]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct ScanStats {
+    pub candidates: u64,
+    pub matches: u64,
+    pub already_marked: u64,
+}
+
+#[cfg(feature = "scan-stats")]
+impl core::ops::AddAssign for ScanStats {
+    fn add_assign(&mut self, other: Self) {
+        self.candidates += other.candidates;
+        self.matches += other.matches;
+        self.already_marked += other.already_marked;
+    }
+}
+
+/// The `[scan-stats]` line. `match_rate` is not a number with no
+/// candidates; print it only when there were some.
+#[cfg(feature = "scan-stats")]
+impl core::fmt::Display for ScanStats {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "[scan-stats] candidates={} matches={} already_marked={} retained_extra={} \
+             match_rate={:.6}%",
+            self.candidates,
+            self.matches,
+            self.already_marked,
+            self.matches.saturating_sub(self.already_marked),
+            100.0 * self.matches as f64 / self.candidates as f64,
+        )
+    }
+}
+
 /// Mark-phase sink: greys unmarked objects onto a worklist.
-pub(crate) struct MarkSink<'a, S: Space> {
+pub(crate) struct MarkSink<'a, S: Space, O = ()> {
+    #[cfg(feature = "scan-stats")]
+    pub(crate) stats: ScanStats,
     /// Classifies conservative root candidates by exact slot-start match;
     /// no per-cycle index to build.
     space: &'a S,
@@ -78,6 +140,10 @@ pub(crate) struct MarkSink<'a, S: Space> {
     /// reached in.
     waiting: HashMap<NonNull<u8>, usize>,
     waiters: Vec<Waiter>,
+    /// In a compacting collection, every object pinned so far: compaction
+    /// leaves them untouched (see [`hold_pinned`](Self::hold_pinned)).
+    held: Option<Vec<NonNull<u8>>>,
+    pub(crate) observer: O,
 }
 
 /// An ephemeron waiting for its key, and the next one waiting for the same
@@ -100,10 +166,18 @@ pub(crate) fn take_probe_count() -> usize {
     PROBES.with(|p| p.replace(0))
 }
 
-impl<'a, S: Space> MarkSink<'a, S> {
+impl<'a, S: Space, O: MarkObserver<S>> MarkSink<'a, S, O> {
     /// A sink marking in `space`; `verify` checks every edge lands in it.
-    pub(crate) fn new(space: &'a S, weaks: &'a WeakTable, heap: HeapId, verify: bool) -> Self {
+    pub(crate) fn new(
+        space: &'a S,
+        weaks: &'a WeakTable,
+        heap: HeapId,
+        verify: bool,
+        observer: O,
+    ) -> Self {
         Self {
+            #[cfg(feature = "scan-stats")]
+            stats: ScanStats::default(),
             space,
             weaks,
             heap,
@@ -113,7 +187,22 @@ impl<'a, S: Space> MarkSink<'a, S> {
             marked: 0,
             waiting: HashMap::new(),
             waiters: Vec::new(),
+            held: None,
+            observer,
         }
+    }
+
+    /// Records every pin for a compacting collection, adding to `held`, the
+    /// objects an earlier marking of the same cycle held.
+    pub(crate) fn holding_pinned(mut self, held: Vec<NonNull<u8>>) -> Self {
+        self.held = Some(held);
+        self
+    }
+
+    /// The pinned objects compaction must not touch, sorted by address;
+    /// empty unless [`holding_pinned`](Self::holding_pinned).
+    pub(crate) fn take_held(&mut self) -> Vec<NonNull<u8>> {
+        self.held.take().unwrap_or_default()
     }
 
     /// Panics if an edge named no object of this heap: a handle of another
@@ -131,6 +220,7 @@ impl<'a, S: Space> MarkSink<'a, S> {
     /// ephemerons wait on probes them.
     fn drain(&mut self) {
         while let Some(ptr) = self.worklist.pop() {
+            self.observer.tracing(ptr);
             // SAFETY: the object is live and its vtable was installed at
             // allocation for its concrete type.
             let trace = unsafe { header::<S::Header>(ptr) }.vtable().trace;
@@ -154,15 +244,16 @@ impl<'a, S: Space> MarkSink<'a, S> {
     fn probe(&mut self, ptr: NonNull<u8>, ops: &'static EphemeronOps) {
         #[cfg(test)]
         PROBES.with(|p| p.set(p.get() + 1));
+        self.observer.probing(ptr);
         let weaks = self.weaks;
         // SAFETY: the registration's ops were built for this object's type.
         unsafe { (ops.probe)(ptr, weaks, &mut Tracer::new(self)) };
     }
 
-    /// Marks everything reachable: the root table's entries, `trace_roots`,
-    /// then whatever `seed` adds, then the ephemeron fixpoint. A value is
-    /// retained only once its key is known reachable, and marking a value
-    /// can make further keys reachable.
+    /// Marks everything reachable: the root table's entries (pinning the
+    /// pinned ones), `trace_roots`, then whatever `seed` adds, then the
+    /// ephemeron fixpoint. A value is retained only once its key is known
+    /// reachable, and marking a value can make further keys reachable.
     ///
     /// Returns the values of the marked ephemerons whose key stayed
     /// unmarked: the collection finalizes and drops them with its dead.
@@ -173,13 +264,18 @@ impl<'a, S: Space> MarkSink<'a, S> {
         seed: impl FnOnce(&mut Self),
         ephemerons: &[EphemeronEntry],
     ) -> Vec<OrphanedValue> {
-        for ptr in roots.iter() {
+        for (ptr, pinned) in roots.iter() {
             self.edge(ptr);
+            // A pinned entry backs a borrow into the object.
+            if pinned {
+                self.pin(ptr);
+            }
         }
         trace_roots(&mut Tracer::new(self));
         seed(self);
         self.drain();
         self.ephemeron_fixpoint(ephemerons);
+        self.hold_pinned(ephemerons);
 
         let weaks = self.weaks;
         ephemerons
@@ -198,6 +294,37 @@ impl<'a, S: Space> MarkSink<'a, S> {
                 ops: entry.ops,
             })
             .collect()
+    }
+
+    /// A pinned object may be borrowed by its embedder, so compaction must
+    /// not run its `relocate`, whose `&mut` would alias that borrow. Its
+    /// edges then stay as they are, so this pins what it points at too:
+    /// its direct children, and the value of a reached ephemeron.
+    fn hold_pinned(&mut self, ephemerons: &[EphemeronEntry]) {
+        let Some(mut held) = self.held.take() else {
+            return;
+        };
+        held.sort_unstable();
+        held.dedup();
+        let mut pins = PinEdges::<S::Header>(core::marker::PhantomData);
+        for &ptr in &held {
+            // SAFETY: a pinned object is marked, so live.
+            let trace = unsafe { header::<S::Header>(ptr) }.vtable().trace;
+            // SAFETY: `ptr` is a live `GcBox` for the vtable's type.
+            unsafe { trace(ptr, &mut Tracer::new(&mut pins)) };
+        }
+        for entry in ephemerons {
+            // SAFETY: header bytes stay readable.
+            let header = unsafe { header::<S::Header>(entry.ptr) };
+            if header.id() == entry.id
+                && header.is_marked()
+                && held.binary_search(&entry.ptr).is_ok()
+            {
+                // SAFETY: a live ephemeron of the entry's type.
+                unsafe { (entry.ops.probe)(entry.ptr, self.weaks, &mut Tracer::new(&mut pins)) };
+            }
+        }
+        self.held = Some(held);
     }
 
     /// Retains the value of every reached ephemeron whose key is reached,
@@ -246,8 +373,12 @@ impl<'a, S: Space> MarkSink<'a, S> {
     }
 }
 
-impl<S: Space> EdgeSink for MarkSink<'_, S> {
+impl<S: Space, O: MarkObserver<S>> EdgeSink for MarkSink<'_, S, O> {
     fn maybe_edge(&mut self, word: usize) {
+        #[cfg(feature = "scan-stats")]
+        {
+            self.stats.candidates += 1;
+        }
         if word == 0 {
             return;
         }
@@ -256,11 +387,20 @@ impl<S: Space> EdgeSink for MarkSink<'_, S> {
         };
         // SAFETY: a live slot start is an object header.
         let header = unsafe { header::<S::Header>(ptr) };
-        // A poison mode keeps freed slots mapped: no object.
+        // A poison mode keeps freed and moved-from slots mapped: no object.
         if header.is_dead() {
             return;
         }
+        #[cfg(feature = "scan-stats")]
+        {
+            self.stats.matches += 1;
+            if header.is_marked() {
+                self.stats.already_marked += 1;
+            }
+        }
         self.edge(ptr);
+        // The word holding the address cannot be rewritten.
+        self.pin(ptr);
     }
 
     #[inline]
@@ -275,6 +415,7 @@ impl<S: Space> EdgeSink for MarkSink<'_, S> {
             self.marked += 1;
             self.worklist.push(ptr);
         }
+        self.observer.reached(self.space, ptr, newly_marked);
     }
 
     #[inline]
@@ -285,9 +426,34 @@ impl<S: Space> EdgeSink for MarkSink<'_, S> {
     }
 
     #[inline]
+    fn pin(&mut self, ptr: NonNull<u8>) {
+        if self.verify && self.space.live_slot_at(ptr.addr().get()) != Some(ptr) {
+            return;
+        }
+        // SAFETY: only reported for an edge already passed to `edge`.
+        unsafe { header::<S::Header>(ptr) }.pin();
+        if let Some(held) = &mut self.held {
+            held.push(ptr);
+        }
+    }
+
+    #[inline]
     fn heap_id(&self) -> Option<HeapId> {
         Some(self.heap)
     }
+}
+
+/// Pins what every reported edge names.
+struct PinEdges<H>(core::marker::PhantomData<H>);
+
+impl<H: MarkBits> EdgeSink for PinEdges<H> {
+    fn edge(&mut self, ptr: NonNull<u8>) {
+        // SAFETY: an edge of a marked object names a live object.
+        unsafe { header::<H>(ptr) }.pin();
+    }
+
+    /// The weak table entry is rewritten by compaction itself.
+    fn traced_edge(&mut self, _key: ContextKey) {}
 }
 
 /// The edges a collection's `trace_roots` reported, kept so that marking
@@ -302,6 +468,7 @@ enum RootEdge {
     Edge(NonNull<u8>),
     Traced(ContextKey),
     Word(usize),
+    Pin(NonNull<u8>),
 }
 
 #[cfg(feature = "windowed")]
@@ -326,6 +493,7 @@ impl RootLog {
                 RootEdge::Edge(ptr) => tracer.sink.edge(ptr),
                 RootEdge::Traced(key) => tracer.sink.traced_edge(key),
                 RootEdge::Word(word) => tracer.sink.maybe_edge(word),
+                RootEdge::Pin(ptr) => tracer.sink.pin(ptr),
             }
         }
     }
@@ -353,6 +521,11 @@ impl EdgeSink for Recorder<'_> {
     fn maybe_edge(&mut self, word: usize) {
         self.log.push(RootEdge::Word(word));
         self.inner.maybe_edge(word);
+    }
+
+    fn pin(&mut self, ptr: NonNull<u8>) {
+        self.log.push(RootEdge::Pin(ptr));
+        self.inner.pin(ptr);
     }
 
     fn heap_id(&self) -> Option<HeapId> {

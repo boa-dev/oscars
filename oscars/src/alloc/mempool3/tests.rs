@@ -274,3 +274,144 @@ fn double_free_is_detected() {
     let y = a.try_alloc(2u64).unwrap().as_ptr().as_ptr() as usize;
     assert_ne!(x, y, "double free must not alias two live allocations");
 }
+
+/// Allocates `n` values into small pages and frees all but every `keep`th,
+/// returning the survivors with their values.
+fn sparse_heap<T: Copy>(
+    a: &mut PoolAllocator<'_>,
+    n: usize,
+    keep: usize,
+    value: impl Fn(usize) -> T,
+) -> Vec<(NonNull<u8>, T)> {
+    let ptrs: Vec<NonNull<u8>> = (0..n)
+        .map(|i| a.try_alloc(value(i)).unwrap().as_ptr().cast::<u8>())
+        .collect();
+    let mut kept = Vec::new();
+    for (i, ptr) in ptrs.into_iter().enumerate() {
+        if i % keep == 0 {
+            kept.push((ptr, value(i)));
+        } else {
+            assert!(a.free_slot(ptr));
+        }
+    }
+    kept
+}
+
+#[test]
+fn evacuation_concentrates_sparse_pools() {
+    let mut a = PoolAllocator::default().with_page_size(1024);
+    let kept = sparse_heap(&mut a, 500, 16, |i| i as u64 * 7 + 1);
+    assert!(a.pools_len() >= 8, "fixture should span many pools");
+
+    let mut evac = a
+        .plan_evacuation(50, |_| true)
+        .expect("sparse pools must be planned");
+    let sources: Vec<NonNull<u8>> = a.evacuation_sources(&evac).collect();
+    assert_eq!(sources.len(), kept.len());
+    for ptr in sources {
+        a.evacuate(&mut evac, ptr).unwrap();
+    }
+    a.finish_evacuation(&evac);
+    a.drop_empty_pools();
+
+    assert_eq!(
+        a.pools_len(),
+        1,
+        "32 survivors fit one pool; every source must empty"
+    );
+    assert_eq!(a.iter_live_slots().count(), kept.len());
+    for (old, value) in kept {
+        let new = evac.forward(old).expect("every survivor moved");
+        // SAFETY: the target slot holds the copied `PoolItem<u64>`.
+        assert_eq!(unsafe { new.cast::<u64>().read() }, value);
+    }
+}
+
+#[test]
+fn evacuation_skips_classes_it_cannot_shrink() {
+    // One sparse pool: moving its survivors would only fill another pool.
+    let mut a = PoolAllocator::default().with_page_size(1024);
+    let _lone = sparse_heap(&mut a, 40, 8, |i| i as u64);
+    assert_eq!(a.pools_len(), 1);
+    assert!(a.plan_evacuation(50, |_| true).is_none());
+
+    // Many pools, all dense.
+    let mut b = PoolAllocator::default().with_page_size(1024);
+    let _dense = sparse_heap(&mut b, 500, 1, |i| i as u64);
+    assert!(b.plan_evacuation(50, |_| true).is_none());
+}
+
+/// A sparse pool holding even one slot that cannot move will not empty, so
+/// it must not be evacuated at all: moving its other slots out would only
+/// duplicate them.
+#[test]
+fn evacuation_skips_pools_with_unmovable_slots() {
+    let mut a = PoolAllocator::default().with_page_size(1024);
+    let kept = sparse_heap(&mut a, 500, 16, |i| i as u64);
+    let pinned = kept[0].0;
+    let pinned_pool = a.find_pool_idx(pinned).unwrap();
+    let evac = a
+        .plan_evacuation(50, |ptr| ptr != pinned)
+        .expect("the other sparse pools are still worth evacuating");
+    assert_eq!(evac.kept_unmovable(), 1);
+    assert!(
+        a.evacuation_sources(&evac)
+            .all(|ptr| a.find_pool_idx(ptr) != Some(pinned_pool)),
+        "the pinned slot's pool must not be a source"
+    );
+}
+
+/// Evacuation never moves an object into a slot less aligned than the
+/// object: not into a pool it looks up, nor into the target it cached for
+/// the size class while moving less aligned objects.
+#[test]
+fn evacuation_keeps_alignment() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    #[repr(align(64))]
+    struct Aligned(u64);
+
+    let mut a = PoolAllocator::default().with_page_size(4096);
+    // A mostly-full pool of the same 64-byte slot size but only 8-byte
+    // alignment: it has free slots and is not a source, so it is the wrong
+    // target an alignment-blind lookup would pick.
+    for i in 0..60u64 {
+        a.try_alloc([i; 8]).unwrap();
+    }
+    let plain = sparse_heap(&mut a, 400, 16, |i| [i as u64; 8]);
+    let aligned = sparse_heap(&mut a, 400, 16, |i| Aligned(i as u64));
+    let mut evac = a
+        .plan_evacuation(50, |_| true)
+        .expect("sparse pools must be planned");
+    // The 8-byte-aligned objects move first, so the class's cached target
+    // is then a pool the 64-byte-aligned ones must not use. (The first
+    // plain survivor filled the dense pool and stays.)
+    let (first, then): (Vec<NonNull<u8>>, Vec<NonNull<u8>>) = a
+        .evacuation_sources(&evac)
+        .partition(|ptr| plain.iter().any(|(p, _)| p == ptr));
+    assert!(
+        !first.is_empty() && then.len() == aligned.len(),
+        "precondition: both populations are evacuated"
+    );
+    for ptr in first {
+        a.evacuate(&mut evac, ptr).unwrap();
+    }
+    for ptr in then {
+        let new = a.evacuate(&mut evac, ptr).unwrap();
+        assert_eq!(
+            new.as_ptr() as usize % 64,
+            0,
+            "evacuated slot lost its alignment"
+        );
+    }
+    a.finish_evacuation(&evac);
+    for (old, value) in aligned {
+        let new = evac.forward(old).unwrap();
+        // SAFETY: the target slot holds the copied `PoolItem<Aligned>`.
+        assert_eq!(unsafe { new.cast::<Aligned>().read() }, value);
+    }
+    for (old, value) in plain {
+        let new = evac.forward(old).unwrap_or(old);
+        // SAFETY: the target, or the unmoved slot, holds a `PoolItem<[u64; 8]>`.
+        assert_eq!(unsafe { new.cast::<[u64; 8]>().read() }, value);
+    }
+}
