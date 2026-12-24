@@ -1,0 +1,44 @@
+# Build-level contract data: what `boa_gc` requires of `oscars`.
+#
+# This file is the checked-in expectation; `tests/boa_harness/contract.rs`
+# asserts `oscars/Cargo.toml` satisfies it. Update it when the boa-side
+# requirement legitimately changes -- never to silence a failure.
+
+[source]
+repo = "boa-dev/boa"
+# The live integration branch.
+branch = "oscars/gc-plan"
+manifest = "core/gc/Cargo.toml"
+# boa consumes oscars as a git dependency on `boa-dev/oscars` branch `main`,
+# not a path dependency. Local changes here do not reach boa until pushed.
+dependency = "git+https://github.com/boa-dev/oscars.git?branch=main"
+
+# Features `boa_gc` names on the `oscars` dependency, directly or via its own
+# feature table (`oscars?/<name>`).
+# Boa also requires `sticky` and `immix`; they are not listed here because
+# `sticky` arrives with the sticky series and `immix` with PR 6.
+[features]
+required = [
+    "windowed",
+    "std",
+    "scan-stats",
+    "heap-stats",
+    "thin-vec",
+    "icu",
+    "either",
+    "arrayvec",
+]
+
+# Collector entry points boa binds to. A rename here is a breaking change for
+# boa even if oscars still compiles; `contract.rs` names each path.
+[api]
+entry = "collectors::windowed::GcContext::default"
+context = "collectors::windowed::GcContext"
+mutation_context = "collectors::windowed::MutationContext"
+root = "collectors::windowed::PersistentRoot"
+rootable = "collectors::windowed::Rootable"
+
+# What boa binds to today, on `oscars/gc-plan`.
+[api.current]
+backend = "collectors::windowed"
+extra_deps = ["typeid"]
