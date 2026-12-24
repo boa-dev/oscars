@@ -1,12 +1,15 @@
 use super::GcRefCell;
+use super::weak_map::{WeakMap, WeakSet};
 use super::*;
 use crate::collectors::config::test_config;
+use crate::collectors::traced::trace::OpaqueWords;
 use core::cell::Cell;
 use oscars::windowed::{Finalize as DFinalize, Trace as DTrace};
 use rust_alloc::rc::Rc;
 use rust_alloc::vec::Vec;
 
 mod basics;
+mod finalize;
 mod pacing;
 
 include!("../../shared_tests/fixtures.rs");
@@ -44,5 +47,17 @@ mod shared {
 
     mod basics {
         include!("../../shared_tests/basics.rs");
+    }
+    mod finalize {
+        include!("../../shared_tests/finalize.rs");
+    }
+    mod pinning {
+        include!("../../shared_tests/pinning.rs");
+    }
+    mod rooted {
+        include!("../../shared_tests/rooted.rs");
+    }
+    mod weak {
+        include!("../../shared_tests/weak.rs");
     }
 }

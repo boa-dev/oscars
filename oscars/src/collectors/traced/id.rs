@@ -39,6 +39,15 @@ impl ObjectId {
 pub(crate) struct IdCounter(Cell<u64>);
 
 impl IdCounter {
+    /// The next id, claimed.
+    ///
+    /// # Panics
+    /// Once the ids below the dead sentinel are used up.
+    #[inline]
+    pub(crate) fn claim(&self) -> ObjectId {
+        self.try_claim().expect("allocation id space exhausted")
+    }
+
     /// The next id, claimed; `None` once the ids below the dead sentinel
     /// are used up.
     #[inline]

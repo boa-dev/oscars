@@ -1,0 +1,9 @@
+error[E0521]: borrowed data escapes outside of closure
+  --> src/collectors/windowed/ui/pinned_gc_cannot_escape_with_pinned.rs:10:31
+   |
+ 9 |         let mut escaped = None;
+   |             ----------- `escaped` declared here, outside of the closure body
+10 |         root.with_pinned(|gc| escaped = Some(gc)); // ERROR: the handle escapes
+   |                           --  ^^^^^^^^^^^^^^^^^^ `gc` escapes the closure body here
+   |                           |
+   |                           `gc` is a reference that is only valid in the closure body

@@ -1,0 +1,5 @@
+error[E0599]: no method named `insert` found for struct `oscars::windowed::Gc<'_, oscars::windowed::WeakMap<'_, u32, u32>>` in the current scope
+  --> src/collectors/windowed/ui/weak_map_needs_write.rs:10:13
+   |
+10 |         map.insert(&mc, key, 2); // ERROR: no `insert` without `write()`
+   |             ^^^^^^ method not found in `oscars::windowed::Gc<'_, oscars::windowed::WeakMap<'_, u32, u32>>`

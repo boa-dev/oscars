@@ -58,6 +58,11 @@ impl Rootable for NoisyFamily {
 /// Small pages, so a few hundred objects span many pools.
 const SMALL_PAGE: core::num::NonZeroUsize = core::num::NonZeroUsize::new(4096).unwrap();
 
+/// Address of a handle, for checking whether its object moved.
+fn addr_of<T: ?Sized>(gc: Gc<'_, T>) -> usize {
+    gc.into_erased_raw().addr().get()
+}
+
 /// Allocates leaves `0..count` and returns every `every`-th with its
 /// number; the rest are garbage.
 fn scattered_leaves(mc: MutationContext<'_>, count: u32, every: u32) -> Vec<(u32, Gc<'_, Leaf>)> {
@@ -65,4 +70,261 @@ fn scattered_leaves(mc: MutationContext<'_>, count: u32, every: u32) -> Vec<(u32
         .map(|i| (i, mc.alloc(Leaf(i))))
         .filter(|(i, _)| i % every == 0)
         .collect()
+}
+
+struct Pair<'gc> {
+    eph: Gc<'gc, Ephemeron<'gc, Leaf, Gc<'gc, Leaf>>>,
+}
+// SAFETY: the ephemeron handle is a normal strong edge; the ephemeron's own
+// `Trace` is what withholds key and value.
+unsafe impl<'gc> Trace for Pair<'gc> {
+    fn trace(&self, v: &mut Tracer<'_>) {
+        v.visit(&self.eph);
+    }
+}
+impl Finalize for Pair<'_> {}
+
+enum PairFamily {}
+impl Rootable for PairFamily {
+    type Branded<'gc> = Pair<'gc>;
+}
+
+struct MapHolder<'gc> {
+    map: WeakMap<'gc, Leaf, Gc<'gc, Leaf>>,
+}
+// SAFETY: forwards to the map.
+unsafe impl<'gc> Trace for MapHolder<'gc> {
+    fn trace(&self, v: &mut Tracer<'_>) {
+        self.map.trace(v);
+    }
+}
+impl Finalize for MapHolder<'_> {}
+enum MapFamily {}
+impl Rootable for MapFamily {
+    type Branded<'gc> = MapHolder<'gc>;
+}
+
+thread_local! {
+    static WATCHED: core::cell::RefCell<Vec<(&'static str, u32)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// An ephemeron value with a `Gc` edge. Its finalizer reads the leaf it
+/// points at; its drop, through a field, does not.
+#[derive(DTrace)]
+struct Watched<'gc> {
+    leaf: Gc<'gc, Leaf>,
+    dropped: WatchedDrop,
+}
+impl Finalize for Watched<'_> {
+    fn finalize(&self) {
+        WATCHED.with(|w| w.borrow_mut().push(("finalize", self.leaf.0)));
+    }
+}
+
+/// Records its owner's drop. A field, since a derived `Trace` type has no
+/// `Drop` of its own.
+struct WatchedDrop;
+// SAFETY: contains no `Gc`.
+unsafe impl Trace for WatchedDrop {
+    fn trace(&self, _: &mut Tracer<'_>) {}
+}
+impl Finalize for WatchedDrop {}
+impl Drop for WatchedDrop {
+    fn drop(&mut self) {
+        WATCHED.with(|w| w.borrow_mut().push(("drop", 0)));
+    }
+}
+
+enum WatchedFamily {}
+impl Rootable for WatchedFamily {
+    type Branded<'gc> = Ephemeron<'gc, Leaf, Watched<'gc>>;
+}
+
+fn take_watched() -> Vec<(&'static str, u32)> {
+    WATCHED.with(|w| core::mem::take(&mut *w.borrow_mut()))
+}
+
+/// A rooted ephemeron on `key` whose value points at a new `Leaf(leaf)`
+/// that nothing else reaches.
+fn watched_ephemeron<'gc>(
+    mc: &MutationContext<'gc>,
+    key: Gc<'gc, Leaf>,
+    leaf: u32,
+) -> PersistentRoot<WatchedFamily> {
+    let leaf = mc.alloc(Leaf(leaf));
+    mc.root_persistent::<WatchedFamily>(mc.alloc_ephemeron(
+        key,
+        Watched {
+            leaf,
+            dropped: WatchedDrop,
+        },
+    ))
+}
+
+// Finalization contract: a collection, of any kind, and teardown finalize
+// every dead object -- its own finalizer and those of everything it owns by
+// value -- before dropping any of them, and mark all of them freed in between
+// (`Trace`, "Finalization and destruction").
+
+thread_local! {
+    static FIELD_FINALIZERS: Cell<u32> = const { Cell::new(0) };
+    static UNLOCKS: core::cell::RefCell<Vec<&'static str>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// No `Gc`, a custom finalizer and a derived `Trace`, so its finalizer runs
+/// wherever it is owned by value.
+#[derive(DTrace, Clone)]
+struct Tracked;
+impl Finalize for Tracked {
+    fn finalize(&self) {
+        FIELD_FINALIZERS.with(|n| n.set(n.get() + 1));
+    }
+}
+
+/// How many `Tracked` one [`FieldOwner`] owns.
+const FIELDS_PER_OWNER: u32 = 5;
+
+/// Owns [`FIELDS_PER_OWNER`] `Tracked`: directly, boxed in an `Option`, two
+/// in a `Vec` and one in a `GcRefCell`.
+#[derive(DTrace, DFinalize)]
+struct FieldOwner {
+    direct: Tracked,
+    boxed: Option<rust_alloc::boxed::Box<Tracked>>,
+    many: Vec<Tracked>,
+    cell: GcRefCell<Tracked>,
+}
+
+fn take_field_finalizers() -> u32 {
+    FIELD_FINALIZERS.with(|n| n.replace(0))
+}
+
+fn new_owner() -> FieldOwner {
+    FieldOwner {
+        direct: Tracked,
+        boxed: Some(rust_alloc::boxed::Box::new(Tracked)),
+        many: rust_alloc::vec![Tracked, Tracked],
+        cell: GcRefCell::new(Tracked),
+    }
+}
+
+fn alloc_owners(ctx: &GcContext, count: usize) {
+    ctx.mutate(|mc| {
+        for _ in 0..count {
+            let _ = mc.alloc(new_owner());
+        }
+    });
+}
+
+/// A map with Rust-owned storage that iterators lock. Dropping it frees the
+/// storage and clears `alive`. It points back at its prototype, which
+/// closes a cycle.
+#[derive(DTrace, DFinalize)]
+struct LockedMap<'gc> {
+    proto: GcRefCell<Option<Gc<'gc, Proto<'gc>>>>,
+    alive: MapAlive,
+    locks: Cell<u32>,
+    storage: GcRefCell<Vec<u32>>,
+}
+
+/// `true` until its owner is dropped. A field, since a derived `Trace`
+/// type has no `Drop` of its own.
+struct MapAlive(Cell<bool>);
+// SAFETY: contains no `Gc`.
+unsafe impl Trace for MapAlive {
+    fn trace(&self, _: &mut Tracer<'_>) {}
+}
+impl Finalize for MapAlive {}
+impl Drop for MapAlive {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// Boa's `MapIteratorLock`: unlocks its map once, from `finalize`.
+#[derive(DTrace)]
+struct IterLock<'gc> {
+    map: Gc<'gc, LockedMap<'gc>>,
+    released: Cell<bool>,
+}
+impl Finalize for IterLock<'_> {
+    fn finalize(&self) {
+        if self.released.replace(true) {
+            return;
+        }
+        let map = self.map.write();
+        let seen = if map.alive.0.get() && *map.storage.borrow() == [1, 0, 2] {
+            map.locks.set(map.locks.get() - 1);
+            field!(map, LockedMap, storage)
+                .borrow_mut()
+                .retain(|&v| v != 0);
+            "unlocked an intact map"
+        } else {
+            "map already destroyed"
+        };
+        UNLOCKS.with(|u| u.borrow_mut().push(seen));
+    }
+}
+
+/// An iterator object: the lock is a field, finalized only through
+/// `finalize_fields`.
+#[derive(DTrace, DFinalize)]
+struct MapIter<'gc> {
+    lock: Option<IterLock<'gc>>,
+}
+
+/// A long-lived object holding the iterator.
+#[derive(DTrace, DFinalize)]
+struct Proto<'gc> {
+    iter: GcRefCell<Option<Gc<'gc, MapIter<'gc>>>>,
+}
+
+/// Builds the unreachable cycle `proto -> iter -> map -> proto`, the map
+/// allocated before the iterator that locks it.
+fn build_locked_map_cycle(ctx: &GcContext) {
+    ctx.mutate(|mc| {
+        let map = mc.alloc(LockedMap {
+            proto: GcRefCell::new(None),
+            alive: MapAlive(Cell::new(true)),
+            locks: Cell::new(1),
+            storage: GcRefCell::new(rust_alloc::vec![1, 0, 2]),
+        });
+        let iter = mc.alloc(MapIter {
+            lock: Some(IterLock {
+                map,
+                released: Cell::new(false),
+            }),
+        });
+        let proto = mc.alloc(Proto {
+            iter: GcRefCell::new(Some(iter)),
+        });
+        *field!(map.write(), LockedMap, proto).borrow_mut() = Some(proto);
+    });
+}
+
+fn take_unlocks() -> Vec<&'static str> {
+    UNLOCKS.with(|u| core::mem::take(&mut *u.borrow_mut()))
+}
+
+/// Embedder data holding traced references to `T`s.
+struct Owner<T: 'static> {
+    refs: GcRefCell<Vec<TracedRef<T>>>,
+}
+// SAFETY: forwards to the cell.
+unsafe impl<T> Trace for Owner<T> {
+    fn trace(&self, tracer: &mut Tracer<'_>) {
+        self.refs.trace(tracer);
+    }
+}
+impl<T> Finalize for Owner<T> {}
+struct OwnerFamily<T: 'static>(core::marker::PhantomData<T>);
+impl<T: 'static> Rootable for OwnerFamily<T> {
+    type Branded<'gc> = Owner<T>;
+}
+
+fn owner<T>(refs: Vec<TracedRef<T>>) -> Owner<T> {
+    Owner {
+        refs: GcRefCell::new(refs),
+    }
 }

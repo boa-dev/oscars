@@ -1,5 +1,5 @@
 // Shared collector tests: contexts, collection, allocation, the
-// derives, `GcRefCell` and safepoints. See `fixtures.rs`.
+// derives, `GcRefCell`, `new_cyclic` and safepoints. See `fixtures.rs`.
 
 use super::*;
 
@@ -244,6 +244,46 @@ fn derived_trace_visits_fields() {
     assert_eq!(ctx.live_count(), 3, "container + both leaves");
 }
 
+/// An ignored field is not traced, so its referent is collectable.
+#[test]
+fn unsafe_ignore_trace_skips_the_field() {
+    #[derive(DTrace, DFinalize)]
+    struct Ignores<'gc> {
+        kept: Gc<'gc, Leaf>,
+        #[unsafe_ignore_trace]
+        #[allow(dead_code)]
+        hidden: Gc<'gc, Leaf>,
+    }
+
+    enum IgnoresFamily {}
+    impl Rootable for IgnoresFamily {
+        type Branded<'gc> = Ignores<'gc>;
+    }
+
+    let mut ctx = GcContext::with_config(test_config());
+    let (root, weak_hidden) = ctx.mutate(|mc| {
+        let hidden = mc.alloc(Leaf(99));
+        let v = mc.alloc(Ignores {
+            kept: mc.alloc(Leaf(1)),
+            hidden,
+        });
+        (
+            mc.root_persistent::<IgnoresFamily>(v),
+            mc.downgrade_persistent::<LeafFamily>(hidden),
+        )
+    });
+
+    ctx.collect();
+
+    ctx.mutate(|mc| {
+        assert_eq!(root.fetch(&mc).kept.0, 1, "traced field survived");
+        assert!(
+            weak_hidden.upgrade(&mc).is_none(),
+            "ignored field must not be traced, so it is collectable"
+        );
+    });
+}
+
 #[test]
 fn gc_ref_cell_borrows_and_traces() {
     struct Holder<'gc> {
@@ -282,6 +322,87 @@ fn gc_ref_cell_borrows_and_traces() {
             "try_borrow reports the conflict instead of panicking"
         );
     });
+}
+
+#[test]
+fn new_cyclic_builds_a_self_reference() {
+    struct SelfRef<'gc> {
+        me: Weak<'gc, SelfRef<'gc>>,
+        tag: u32,
+    }
+    // SAFETY: the only field is weak, which is not an edge.
+    unsafe impl<'gc> Trace for SelfRef<'gc> {
+        fn trace(&self, _: &mut Tracer<'_>) {}
+    }
+    impl Finalize for SelfRef<'_> {}
+
+    let ctx = GcContext::with_config(test_config());
+    ctx.mutate(|mc| {
+        let gc = mc.new_cyclic(|weak| {
+            // Not yet initialised, so it must not upgrade.
+            assert!(
+                weak.upgrade(&mc).is_none(),
+                "weak must not upgrade during construction"
+            );
+            SelfRef { me: weak, tag: 42 }
+        });
+
+        assert_eq!(gc.tag, 42);
+        let back = gc.me.upgrade(&mc).expect("upgrades once initialised");
+        assert_eq!(back.tag, 42);
+        assert!(Gc::ptr_eq(&gc, &back), "weak resolves to the same object");
+    });
+}
+
+#[test]
+fn new_cyclic_result_is_a_normal_object() {
+    struct Node2<'gc> {
+        me: Weak<'gc, Node2<'gc>>,
+    }
+    // SAFETY: weak only.
+    unsafe impl<'gc> Trace for Node2<'gc> {
+        fn trace(&self, _: &mut Tracer<'_>) {}
+    }
+    impl Finalize for Node2<'_> {}
+    enum Node2Family {}
+    impl Rootable for Node2Family {
+        type Branded<'gc> = Node2<'gc>;
+    }
+
+    let mut ctx = GcContext::with_config(test_config());
+    // Unrooted: must be collected like anything else.
+    ctx.mutate(|mc| {
+        let _ = mc.new_cyclic(|me| Node2 { me });
+    });
+    assert_eq!(ctx.live_count(), 1);
+    ctx.collect();
+    assert_eq!(
+        ctx.live_count(),
+        0,
+        "cyclic allocation is still collectable"
+    );
+
+    // Rooted: survives, and the self-weak still resolves.
+    let root = ctx.mutate(|mc| mc.root_persistent::<Node2Family>(mc.new_cyclic(|me| Node2 { me })));
+    ctx.collect();
+    ctx.mutate(|mc| {
+        assert!(root.fetch(&mc).me.upgrade(&mc).is_some());
+    });
+}
+
+/// An initialiser that panics leaves no weak-table slot behind.
+#[test]
+fn new_cyclic_that_panics_releases_its_weak_slot() {
+    let mut ctx = GcContext::with_config(test_config());
+    let before = ctx.weak_entry_count();
+    let built = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        ctx.mutate(|mc| {
+            let _ = mc.new_cyclic::<Leaf, _>(|_| panic!("initialiser failed"));
+        });
+    }));
+    assert!(built.is_err(), "precondition: the initialiser panicked");
+    ctx.collect();
+    assert_eq!(ctx.weak_entry_count(), before, "the reserved slot leaked");
 }
 
 #[test]
@@ -451,4 +572,25 @@ fn heap_verifier_reports_an_edge_marking_missed() {
         }))
     });
     ctx.collect();
+}
+
+/// The heap verifier reports an edge to another context's object, which
+/// marking would otherwise mark in that context's heap.
+#[test]
+#[should_panic(expected = "not an object of this heap")]
+fn heap_verifier_reports_an_edge_into_another_heap() {
+    // SAFETY: test-only: deliberately stores `b`'s object in `a`'s; nothing
+    // outlives either context.
+    let a = unsafe {
+        DetachedContext::with_config(GcConfig {
+            verify_heap: true,
+            ..test_config()
+        })
+    };
+    // SAFETY: as above.
+    let b = unsafe { DetachedContext::with_config(test_config()) };
+    let foreign = b.mc().alloc(Leaf(1));
+    let _holder = a.mc().root(a.mc().alloc(GcRefCell::new(Some(foreign))));
+    // SAFETY: every live handle of `a` is rooted.
+    unsafe { a.collect_at_safepoint(|_| {}) };
 }

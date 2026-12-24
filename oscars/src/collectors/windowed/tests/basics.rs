@@ -34,6 +34,32 @@ fn values_larger_than_a_slab_allocate() {
     assert_eq!(drops.get(), 1);
 }
 
+/// A value `try_alloc` could not place is dropped once the heap is no
+/// longer borrowed, so its `Drop` may use the context.
+#[test]
+fn a_failed_allocation_drops_its_value_outside_the_heap_borrow() {
+    struct Reenters(MutationContext<'static>, Rc<Cell<bool>>);
+    // SAFETY: contains no `Gc`.
+    unsafe impl Trace for Reenters {
+        fn trace(&self, _: &mut Tracer<'_>) {}
+    }
+    impl Finalize for Reenters {}
+    impl Drop for Reenters {
+        fn drop(&mut self) {
+            let _ = self.0.alloc(Leaf(0));
+            self.1.set(true);
+        }
+    }
+
+    let dropped = Rc::new(Cell::new(false));
+    // SAFETY: no handle outlives the context.
+    let ctx = unsafe { DetachedContext::with_config(test_config()) };
+    heap::fail_next_alloc();
+    let result = ctx.mc().try_alloc(Reenters(*ctx.mc(), Rc::clone(&dropped)));
+    assert!(result.is_err());
+    assert!(dropped.get());
+}
+
 /// Slots freed among survivors take the next allocations: a second wave
 /// that fits in them opens no pool.
 #[test]
