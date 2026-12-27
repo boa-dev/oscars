@@ -1,6 +1,6 @@
 //! size-class memory pool. typed GC objects go into per size class slot pools
-//! where freed slots are recycled via a free list, raw byte allocations use
-//! separate bump pages
+//! where freed slots are reused lowest address first, raw byte allocations
+//! use separate bump pages
 
 use core::{cell::Cell, ptr::NonNull};
 use rust_alloc::alloc::{Layout, LayoutError};
@@ -20,6 +20,11 @@ pub enum PoolAllocError {
     OutOfMemory,
     AlignmentNotPossible,
     AllocIdExhausted,
+    /// No size class can hold a value of this size and alignment.
+    ObjectTooLarge {
+        size: usize,
+        align: usize,
+    },
 }
 
 impl From<LayoutError> for PoolAllocError {
@@ -28,21 +33,29 @@ impl From<LayoutError> for PoolAllocError {
     }
 }
 
+/// Slot sizes. 112 sits between 96 and 128 because a 24-byte GC header plus
+/// an engine's ordinary object (88 bytes in Boa) lands exactly there; without
+/// it every such object pays 16 bytes of rounding.
 const SIZE_CLASSES: &[usize] = &[
-    16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+    16, 24, 32, 48, 64, 96, 112, 128, 192, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 ];
 
-#[inline(always)]
-fn size_class_index_for(size: usize) -> usize {
-    // binary search over size classes
-    let idx = SIZE_CLASSES.partition_point(|&sc| sc < size);
-    assert!(
-        idx < SIZE_CLASSES.len(),
-        "object size {size}B exceeds the largest size class ({}B); \
-         consider adding a larger class",
-        SIZE_CLASSES.last().unwrap()
-    );
-    idx
+/// Smallest size class that fits `size` **and** divides evenly by `align`,
+/// so consecutive slots stay aligned.
+///
+/// Returns the class index; `alloc_cache` is keyed by it. `None` when the
+/// request exceeds the largest class — an error rather than a panic from
+/// inside a GC allocator (allocator_review.md X-3).
+#[inline]
+fn size_class_index_for(size: usize, align: usize) -> Option<usize> {
+    debug_assert!(align.is_power_of_two());
+    let start = SIZE_CLASSES.partition_point(|&sc| sc < size);
+    SIZE_CLASSES
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find(|&(_, &sc)| sc % align == 0)
+        .map(|(i, _)| i)
 }
 
 const DEFAULT_PAGE_SIZE: usize = 262_144;
@@ -60,7 +73,7 @@ pub struct PoolAllocator<'alloc> {
     // cached index of the last pool used by free_slot
     pub(crate) free_cache: Cell<usize>,
     // per size class cached index of the last pool used by alloc_slot
-    pub(crate) alloc_cache: [Cell<usize>; 17],
+    pub(crate) alloc_cache: [Cell<usize>; SIZE_CLASSES.len()],
     // empty slot pools kept alive to avoid OS reallocation on the next cycle
     pub(crate) recycled_pools: Vec<SlotPool>,
     // maximum number of idle pages held across all size classes
@@ -118,6 +131,20 @@ impl<'alloc> PoolAllocator<'alloc> {
         self.slot_pools.iter().flat_map(|pool| pool.iter_live())
     }
 
+    /// Whether `addr` is the start of a live slot in any pool.
+    #[must_use]
+    pub fn is_live_slot_start(&self, addr: usize) -> bool {
+        self.slot_pools.iter().any(|p| p.is_live_slot_start(addr))
+    }
+
+    /// The live slot starting exactly at `addr`, as a pointer derived from
+    /// its pool's buffer, so it can be dereferenced even when `addr` came
+    /// from an integer (a conservatively scanned word).
+    #[must_use]
+    pub fn live_slot_at(&self, addr: usize) -> Option<NonNull<u8>> {
+        self.slot_pools.iter().find_map(|p| p.live_slot_at(addr))
+    }
+
     pub fn is_below_threshold(&self) -> bool {
         // keep 25% headroom so collection fires before the last page fills
         let margin = self.heap_threshold / 4;
@@ -163,86 +190,92 @@ impl<'alloc> PoolAllocator<'alloc> {
 
     #[inline]
     pub fn try_alloc<T>(&mut self, value: T) -> Result<PoolPointer<'alloc, T>, PoolAllocError> {
-        let needed = core::mem::size_of::<PoolItem<T>>().max(8);
-        let sc_idx = size_class_index_for(needed);
-        let slot_size = SIZE_CLASSES.get(sc_idx).copied().unwrap_or(needed);
+        let slot_ptr = self.try_alloc_layout(Layout::new::<PoolItem<T>>())?;
+        // SAFETY: the slot is freshly claimed, and sized and aligned for
+        // `PoolItem<T>`.
+        unsafe {
+            let dst = slot_ptr.as_ptr() as *mut PoolItem<T>;
+            dst.write(PoolItem(value));
+            Ok(PoolPointer::from_raw(NonNull::new_unchecked(dst)))
+        }
+    }
+
+    /// Claims an uninitialised slot in the smallest size class that fits
+    /// `layout`, for a value whose size is only known at run time.
+    ///
+    /// # Errors
+    /// [`PoolAllocError::ObjectTooLarge`] when no size class fits, or an
+    /// error from allocating a new pool.
+    #[inline]
+    pub fn try_alloc_layout(&mut self, layout: Layout) -> Result<NonNull<u8>, PoolAllocError> {
+        let needed = layout.size().max(8);
+        let align = layout.align();
+        let sc_idx = size_class_index_for(needed, align).ok_or(PoolAllocError::ObjectTooLarge {
+            size: needed,
+            align,
+        })?;
+        let slot_size = SIZE_CLASSES[sc_idx];
 
         let cached_idx = self.alloc_cache[sc_idx].get();
         if cached_idx < self.slot_pools.len() {
             let pool = &self.slot_pools[cached_idx];
             if pool.slot_size == slot_size
+                && pool.align >= align
                 && let Some(slot_ptr) = pool.alloc_slot()
             {
-                // SAFETY: slot_ptr was successfully allocated for this size class
-                return unsafe {
-                    let dst = slot_ptr.as_ptr() as *mut PoolItem<T>;
-                    dst.write(PoolItem(value));
-                    Ok(PoolPointer::from_raw(NonNull::new_unchecked(dst)))
-                };
+                return Ok(slot_ptr);
             }
         }
+
+        self.alloc_slot_slow(sc_idx, align)
+    }
+
+    /// Claims a slot of size class `sc_idx` aligned to `align`, from any
+    /// pool with room, else from a recycled or fresh pool.
+    fn alloc_slot_slow(
+        &mut self,
+        sc_idx: usize,
+        align: usize,
+    ) -> Result<NonNull<u8>, PoolAllocError> {
+        let slot_size = SIZE_CLASSES[sc_idx];
 
         // try existing pools with matching slot_size first
         for (i, pool) in self.slot_pools.iter().enumerate().rev() {
             if pool.slot_size == slot_size
+                && pool.align >= align
                 && let Some(slot_ptr) = pool.alloc_slot()
             {
                 self.alloc_cache[sc_idx].set(i);
-                // SAFETY: slot_ptr was successfully allocated for this size class
-                return unsafe {
-                    let dst = slot_ptr.as_ptr() as *mut PoolItem<T>;
-                    dst.write(PoolItem(value));
-                    Ok(PoolPointer::from_raw(NonNull::new_unchecked(dst)))
-                };
+                return Ok(slot_ptr);
             }
         }
 
         // need a new pool for this size class
         // try the recycle list first
         // to avoid a round trip through the OS allocator
-        if let Some(pos) = self
+        let pool = if let Some(pos) = self
             .recycled_pools
             .iter()
-            .rposition(|p| p.slot_size == slot_size)
+            .rposition(|p| p.slot_size == slot_size && p.align >= align)
         {
-            let pool = self.recycled_pools.swap_remove(pos);
             // pool.reset() was already called in drop_empty_pools when it was parked
-            let slot_ptr = pool.alloc_slot().ok_or(PoolAllocError::OutOfMemory)?;
-            let insert_idx = self.slot_pools.len();
-            // insert new pool into sorted index
-            let (base, end) = pool.slot_range();
-            let spos = self.sorted_ranges.partition_point(|&(b, _, _)| b < base);
-            self.sorted_ranges.insert(spos, (base, end, insert_idx));
-            self.slot_pools.push(pool);
-            self.alloc_cache[sc_idx].set(insert_idx);
-
-            // SAFETY: slot_ptr was successfully allocated for this size class
-            return unsafe {
-                let dst = slot_ptr.as_ptr() as *mut PoolItem<T>;
-                dst.write(PoolItem(value));
-                Ok(PoolPointer::from_raw(NonNull::new_unchecked(dst)))
-            };
-        }
-
-        // Recycle list had no match, allocate a fresh page from the OS.
-        let total = self.page_size.max(slot_size * 4);
-        let new_pool = SlotPool::try_init(slot_size, total, 16)?;
-        self.current_heap_size += new_pool.layout.size();
-        let slot_ptr = new_pool.alloc_slot().ok_or(PoolAllocError::OutOfMemory)?;
+            self.recycled_pools.swap_remove(pos)
+        } else {
+            // Recycle list had no match, allocate a fresh page from the OS.
+            let total = self.page_size.max(slot_size * 4);
+            let new_pool = SlotPool::try_init(slot_size, total, align)?;
+            self.current_heap_size += new_pool.layout.size();
+            new_pool
+        };
+        let slot_ptr = pool.alloc_slot().ok_or(PoolAllocError::OutOfMemory)?;
         let insert_idx = self.slot_pools.len();
         // insert new pool into sorted index
-        let (base, end) = new_pool.slot_range();
+        let (base, end) = pool.slot_range();
         let spos = self.sorted_ranges.partition_point(|&(b, _, _)| b < base);
         self.sorted_ranges.insert(spos, (base, end, insert_idx));
-        self.slot_pools.push(new_pool);
+        self.slot_pools.push(pool);
         self.alloc_cache[sc_idx].set(insert_idx);
-
-        // SAFETY: slot_ptr was successfully allocated for this size class
-        unsafe {
-            let dst = slot_ptr.as_ptr() as *mut PoolItem<T>;
-            dst.write(PoolItem(value));
-            Ok(PoolPointer::from_raw(NonNull::new_unchecked(dst)))
-        }
+        Ok(slot_ptr)
     }
 
     /// drops the value at `ptr` and returns the slot to the allocator
@@ -258,25 +291,25 @@ impl<'alloc> PoolAllocator<'alloc> {
     }
 
     #[inline]
-    pub fn free_slot(&mut self, ptr: NonNull<u8>) {
+    /// Frees a slot, returning `false` if no pool owns it or it was already
+    /// vacant (a double free).
+    pub fn free_slot(&mut self, ptr: NonNull<u8>) -> bool {
         // Fast path: check if the pointer belongs to the last used pool
         let cached = self.free_cache.get();
         if cached < self.slot_pools.len() && self.slot_pools[cached].owns(ptr) {
-            self.slot_pools[cached].free_slot(ptr);
-            return;
+            return self.slot_pools[cached].free_slot(ptr);
         }
 
         // O(log n) binary search via the sorted address range index
         if let Some(pool_idx) = self.find_pool_idx(ptr) {
-            self.slot_pools[pool_idx].free_slot(ptr);
             self.free_cache.set(pool_idx);
-            return;
+            return self.slot_pools[pool_idx].free_slot(ptr);
         }
         debug_assert!(
             false,
-            "free_slot called with pointer {ptr:p} not owned by any slot pool; \
-             possible double-free or pointer from a raw page"
+            "free_slot called with pointer {ptr:p} not owned by any slot pool"
         );
+        false
     }
 
     /// bump allocate raw bytes onto a BumpPage

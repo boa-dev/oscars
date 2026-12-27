@@ -4,13 +4,6 @@ use rust_alloc::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 
 use crate::alloc::mempool3::PoolAllocError;
 
-/// free slot pointing to the next free slot
-/// `repr(C)` puts `next` exactly at the start of the slot
-#[repr(C)]
-pub(crate) struct FreeSlot {
-    next: *mut FreeSlot,
-}
-
 /// transparent wrapper around a GC value
 /// liveness is tracked by the pool bitmap
 #[derive(Debug)]
@@ -125,31 +118,46 @@ impl core::fmt::Debug for SlotPool {
 }
 
 /// fixed size slot pool with the layout: `[ bitmap ][ slots ]`
-/// bitmap tracks live slots, freed slots form a linked list to be reused
+///
+/// The bitmap tracks live slots. Freed slots are reused lowest address
+/// first, by scanning the bitmap upward from `next_free`, so objects
+/// allocated together after a sweep still end up next to each other, rather
+/// than scattered in the reverse of the order they died.
+///
+/// Alignment invariant: `buffer` is aligned to `align`, `bitmap_bytes` is a
+/// multiple of `align`, and `slot_size` is a multiple of `align`. Together
+/// these make every slot address `align`-aligned.
 pub(crate) struct SlotPool {
     pub(crate) slot_size: usize,
     pub(crate) slot_count: usize,
+    /// Alignment guaranteed for every slot in this pool.
+    pub(crate) align: usize,
     pub(crate) layout: Layout,
     pub(crate) buffer: NonNull<u8>,
     pub(crate) bitmap_bytes: usize,
     pub(crate) bump: Cell<usize>,
-    // head of the free list, None when empty
-    pub(crate) free_list: Cell<Option<NonNull<FreeSlot>>>,
+    // every slot below this index is known to be allocated
+    pub(crate) next_free: Cell<usize>,
     // occupied slot count, kept in sync with the bitmap by alloc_slot/free_slot
     pub(crate) live: Cell<usize>,
 }
 
 impl SlotPool {
+    /// `align` is the alignment every slot must satisfy. `slot_size` MUST be
+    /// a multiple of it; `PoolAllocator` guarantees that by choosing a size
+    /// class which divides evenly.
     pub fn try_init(
         slot_size: usize,
         total_capacity: usize,
-        max_align: usize,
+        align: usize,
     ) -> Result<Self, PoolAllocError> {
-        assert!(
-            slot_size >= core::mem::size_of::<FreeSlot>(),
-            "slot_size must fit a FreeSlot (needed for the intrusive free list)"
+        assert!(align.is_power_of_two(), "align must be a power of two");
+        assert_eq!(
+            slot_size % align,
+            0,
+            "slot_size {slot_size} must be a multiple of align {align}, \
+             otherwise consecutive slots drift out of alignment"
         );
-
         // TODO: We should really test this more against different slot sizes
         // and capacities to ensure that we are not violating any layouts
 
@@ -189,11 +197,22 @@ impl SlotPool {
         // For 129 estimated slots => 129 / 64 = 3 * 8 = 24 bitmap bytes
         //
         // ... so on and so forth
-        let bitmap_bytes = estimated_slot_count.div_ceil(ROUNDING_BITS) * BYTES_FOR_ROUNDING_BITS;
+        //
+        // The bitmap is then padded up to `align`, so that `slot_base`
+        // (= buffer + bitmap_bytes) is itself `align`-aligned. A bare
+        // multiple of 8 is what put every slot of the 96-byte class at
+        // `addr % 16 == 8` (allocator_review.md X-2).
+        let bitmap_bytes = estimated_slot_count
+            .div_ceil(ROUNDING_BITS)
+            .saturating_mul(BYTES_FOR_ROUNDING_BITS)
+            .next_multiple_of(align);
         let slot_area = total_capacity.saturating_sub(bitmap_bytes);
         let slot_count = slot_area / slot_size;
 
-        let layout = Layout::from_size_align(total_capacity, max_align)
+        // The buffer must satisfy the slot alignment, and be at least `u64`
+        // aligned so the bitmap chunks are well-formed.
+        let buffer_align = align.max(core::mem::align_of::<u64>());
+        let layout = Layout::from_size_align(total_capacity, buffer_align)
             .map_err(PoolAllocError::LayoutError)?;
 
         // SAFETY: allocating with a valid Layout
@@ -214,11 +233,12 @@ impl SlotPool {
         Ok(Self {
             slot_size,
             slot_count,
+            align,
             layout,
             buffer,
             bitmap_bytes,
             bump: Cell::new(0),
-            free_list: Cell::new(None),
+            next_free: Cell::new(0),
             live: Cell::new(0),
         })
     }
@@ -265,6 +285,11 @@ impl SlotPool {
     }
 
     #[inline]
+    fn bitmap_is_set(&self, i: usize) -> bool {
+        self.bitmap_chunk(i).get() & (1u64 << (i % 64)) != 0
+    }
+
+    #[inline]
     fn bitmap_clear(&self, i: usize) {
         let chunk = self.bitmap_chunk(i);
         chunk.set(chunk.get() & !(1u64 << (i % 64)));
@@ -280,52 +305,55 @@ impl SlotPool {
         (base, end)
     }
 
-    /// allocate a slot, returns None if full.
+    /// Allocates the lowest free slot, or returns `None` if the pool is full.
     #[inline]
     pub fn alloc_slot(&self) -> Option<NonNull<u8>> {
-        // pop from free list if available
-        if let Some(head) = self.free_list.get() {
-            // SAFETY: `head` points to a FreeSlot we wrote in free_slot
-            // reading `next` is safe while the slot is in the free list
-            let next = unsafe { (*head.as_ptr()).next };
-            self.free_list.set(NonNull::new(next));
-
-            let nn = head.cast::<u8>();
-            let idx = self.slot_index(nn);
-            self.bitmap_set(idx);
-            self.live.set(self.live.get() + 1);
-            return Some(nn);
+        let bump = self.bump.get();
+        // Reuse a freed slot below the bump line, a bitmap word at a time.
+        let mut i = self.next_free.get();
+        while i < bump {
+            // Bits below `i` in this word are known taken.
+            let word = self.bitmap_chunk(i).get() | ((1u64 << (i % 64)) - 1);
+            if word != u64::MAX {
+                let idx = (i - i % 64) + (!word).trailing_zeros() as usize;
+                if idx >= bump {
+                    break;
+                }
+                self.bitmap_set(idx);
+                self.live.set(self.live.get() + 1);
+                self.next_free.set(idx + 1);
+                return Some(self.slot_ptr(idx));
+            }
+            i = i - i % 64 + 64;
         }
 
-        let idx = self.bump.get();
-        if idx >= self.slot_count {
+        if bump >= self.slot_count {
+            self.next_free.set(bump);
             return None;
         }
-        self.bump.set(idx + 1);
-        let ptr = self.slot_ptr(idx);
-        self.bitmap_set(idx);
+        self.bump.set(bump + 1);
+        self.next_free.set(bump + 1);
+        self.bitmap_set(bump);
         self.live.set(self.live.get() + 1);
-        Some(ptr)
+        Some(self.slot_ptr(bump))
     }
 
-    /// return a slot to the free list
+    /// Returns a slot to the pool.
+    ///
+    /// Returns `false` if the slot was already vacant — a double free, an
+    /// O(1) bitmap check (allocator_review.md X-4).
     #[inline]
-    pub fn free_slot(&self, ptr: NonNull<u8>) {
+    pub fn free_slot(&self, ptr: NonNull<u8>) -> bool {
         let idx = self.slot_index(ptr);
-        self.bitmap_clear(idx);
-        // SAFETY: slot is large enough to hold a FreeSlot,
-        // we reinterpret the slot's memory as a free list node.
-        unsafe {
-            let node = ptr.cast::<FreeSlot>();
-            // null marks the end of the intrusive free list
-            let next = match self.free_list.get() {
-                Some(head) => head.as_ptr(),
-                None => core::ptr::null_mut(),
-            };
-            node.as_ptr().write(FreeSlot { next });
-            self.free_list.set(Some(node));
+        if idx >= self.slot_count || !self.bitmap_is_set(idx) {
+            return false;
         }
-        self.live.set(self.live.get().saturating_sub(1));
+        self.bitmap_clear(idx);
+        if idx < self.next_free.get() {
+            self.next_free.set(idx);
+        }
+        self.live.set(self.live.get() - 1);
+        true
     }
 
     /// Iterates over all live (allocated) slot pointers in this pool.
@@ -338,6 +366,37 @@ impl SlotPool {
                 None
             }
         })
+    }
+
+    /// Whether `addr` is exactly the start of a live slot in this pool.
+    ///
+    /// Exact-match only: interior addresses are rejected. Used for
+    /// conservative root scanning, where an arbitrary word must be
+    /// classified without dereferencing it.
+    pub(crate) fn is_live_slot_start(&self, addr: usize) -> bool {
+        let base = self.slot_base() as usize;
+        if addr < base {
+            return false;
+        }
+        let offset = addr - base;
+        if !offset.is_multiple_of(self.slot_size) {
+            return false;
+        }
+        let i = offset / self.slot_size;
+        if i >= self.slot_count {
+            return false;
+        }
+        self.bitmap_chunk(i).get() & (1u64 << (i % 64)) != 0
+    }
+
+    /// The live slot starting exactly at `addr`, as a pointer derived from
+    /// this pool's buffer.
+    pub(crate) fn live_slot_at(&self, addr: usize) -> Option<NonNull<u8>> {
+        let base = self.slot_base() as usize;
+        let offset = addr.checked_sub(base)?;
+        let i = offset / self.slot_size;
+        (offset.is_multiple_of(self.slot_size) && i < self.slot_count && self.bitmap_is_set(i))
+            .then(|| self.slot_ptr(i))
     }
 
     /// returns true when the pool is empty and safe to drop
@@ -366,7 +425,7 @@ impl SlotPool {
             core::ptr::write_bytes(self.buffer.as_ptr(), 0, self.bitmap_bytes);
         }
         self.bump.set(0);
-        self.free_list.set(None);
+        self.next_free.set(0);
     }
 }
 

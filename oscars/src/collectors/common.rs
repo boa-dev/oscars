@@ -24,6 +24,25 @@ use std::collections::{HashMap, HashSet};
 /// Implement this to run cleanup logic before the GC frees an object.
 /// The default implementation is a no-op
 pub trait Finalize {
+    /// Whether this type's own [`finalize`](Self::finalize) may do
+    /// anything. `false` promises it is the empty default, which lets a
+    /// collector skip finalizing a dead object whose type and fields all
+    /// say so (see each collector's `Trace::needs_finalize`).
+    ///
+    /// Defaults to `true`, the conservative answer for a hand-written impl.
+    /// `#[derive(Finalize)]` and every sized impl in this module return `false`.
+    ///
+    /// A function rather than an associated const, and `Self: Sized`, so
+    /// that the trait stays dyn-compatible: `mark_sweep` uses `dyn Trace`
+    /// with `Finalize` as a supertrait.
+    #[inline]
+    fn custom() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
     /// Cleanup logic for a type
     fn finalize(&self) {}
 }
@@ -32,7 +51,7 @@ pub trait Finalize {
 
 macro_rules! simple_finalize {
     ($($T:ty),* $(,)?) => {
-        $( impl Finalize for $T {} )*
+        $( impl Finalize for $T { fn custom() -> bool { false } } )*
     }
 }
 
@@ -56,7 +75,6 @@ simple_finalize![
     char,
     TypeId,
     String,
-    str,
     Rc<str>,
     NonZeroIsize,
     NonZeroUsize,
@@ -87,14 +105,22 @@ simple_finalize![atomic::AtomicI64, atomic::AtomicU64];
 #[cfg(target_has_atomic = "ptr")]
 simple_finalize![atomic::AtomicIsize, atomic::AtomicUsize];
 
-impl<T: ?Sized> Finalize for &'static T {}
+impl<T: ?Sized> Finalize for &'static T {
+    fn custom() -> bool {
+        false
+    }
+}
 
-impl<T: Finalize, const N: usize> Finalize for [T; N] {}
+impl<T: Finalize, const N: usize> Finalize for [T; N] {
+    fn custom() -> bool {
+        false
+    }
+}
 
 // Function pointer tuples, provide `Finalize` for function types.
 macro_rules! fn_finalize_one {
     ($ty:ty $(,$args:ident)*) => {
-        impl<Ret $(,$args)*> Finalize for $ty {}
+        impl<Ret $(,$args)*> Finalize for $ty { fn custom() -> bool { false } }
     }
 }
 macro_rules! fn_finalize_group {
@@ -117,7 +143,7 @@ macro_rules! fn_finalize_group {
 macro_rules! tuple_finalize {
     () => {};
     ($($args:ident),*) => {
-        impl<$($args),*> Finalize for ($($args,)*) {}
+        impl<$($args),*> Finalize for ($($args,)*) { fn custom() -> bool { false } }
     }
 }
 
@@ -146,56 +172,54 @@ type_arg_impls![
     (A, B, C, D, E, F, G, H, I, J, K, L);
 ];
 
-impl<T: Finalize + ?Sized> Finalize for Box<T> {}
-impl<T: Finalize> Finalize for Box<[T]> {}
-impl<T: Finalize> Finalize for Vec<T> {}
-
-#[cfg(feature = "thin-vec")]
-impl<T: Finalize> Finalize for thin_vec::ThinVec<T> {}
-
-impl<T: Finalize> Finalize for Option<T> {}
-impl<T: Finalize, E: Finalize> Finalize for Result<T, E> {}
-impl<T: Ord + Finalize> Finalize for BinaryHeap<T> {}
-impl<K: Finalize, V: Finalize> Finalize for BTreeMap<K, V> {}
-impl<T: Finalize> Finalize for BTreeSet<T> {}
-impl<T: Finalize> Finalize for LinkedList<T> {}
-impl<T: Finalize> Finalize for VecDeque<T> {}
-
-use core::hash::{BuildHasher, Hash};
-impl<K: Eq + Hash + Finalize, V: Finalize, S: BuildHasher> Finalize
-    for hashbrown::hash_map::HashMap<K, V, S>
-{
+/// `impl Finalize` with an empty `finalize`, for types defined elsewhere.
+macro_rules! empty_finalize {
+    ($(#[$meta:meta])* [$($generics:tt)*] $t:ty $(where $($bounds:tt)+)?) => {
+        $(#[$meta])*
+        impl<$($generics)*> Finalize for $t $(where $($bounds)+)? {
+            fn custom() -> bool {
+                false
+            }
+        }
+    };
 }
 
-#[cfg(feature = "std")]
-impl<K: Eq + Hash + Finalize, V: Finalize, S: BuildHasher> Finalize for HashMap<K, V, S> {}
+empty_finalize!([T: Finalize + ?Sized] Box<T>);
+empty_finalize!([T: Finalize] Box<[T]>);
+empty_finalize!([T: Finalize] Vec<T>);
+empty_finalize!(#[cfg(feature = "thin-vec")] [T: Finalize] thin_vec::ThinVec<T>);
+empty_finalize!([T: Finalize] Option<T>);
+empty_finalize!([T: Finalize, E: Finalize] Result<T, E>);
+empty_finalize!([T: Ord + Finalize] BinaryHeap<T>);
+empty_finalize!([K: Finalize, V: Finalize] BTreeMap<K, V>);
+empty_finalize!([T: Finalize] BTreeSet<T>);
+empty_finalize!([T: Finalize] LinkedList<T>);
+empty_finalize!([T: Finalize] VecDeque<T>);
 
-#[cfg(feature = "std")]
-impl<T: Eq + Hash + Finalize, S: BuildHasher> Finalize for HashSet<T, S> {}
+use core::hash::{BuildHasher, Hash};
+empty_finalize!(
+    [K: Eq + Hash + Finalize, V: Finalize, S: BuildHasher] hashbrown::hash_map::HashMap<K, V, S>
+);
+empty_finalize!(#[cfg(feature = "std")] [K: Eq + Hash + Finalize, V: Finalize, S: BuildHasher] HashMap<K, V, S>);
+empty_finalize!(#[cfg(feature = "std")] [T: Eq + Hash + Finalize, S: BuildHasher] HashSet<T, S>);
 
-impl<T: Finalize> Finalize for Cell<Option<T>> {}
-impl<T: Finalize> Finalize for OnceCell<T> {}
-impl<T: ToOwned + Finalize + ?Sized> Finalize for Cow<'static, T> where T::Owned: Finalize {}
+empty_finalize!([T: Finalize] Cell<Option<T>>);
+empty_finalize!([T: Finalize] OnceCell<T>);
+empty_finalize!([T: ToOwned + Finalize + ?Sized] Cow<'static, T> where T::Owned: Finalize);
 
-impl<T> Finalize for PhantomData<T> {}
+empty_finalize!([T] PhantomData<T>);
 
-#[cfg(feature = "icu")]
-impl Finalize for icu_locale_core::LanguageIdentifier {}
+empty_finalize!(#[cfg(feature = "icu")] [] icu_locale_core::LanguageIdentifier);
+empty_finalize!(#[cfg(feature = "icu")] [] icu_locale_core::Locale);
+empty_finalize!(#[cfg(feature = "either")] [L: Finalize, R: Finalize] either::Either<L, R>);
+empty_finalize!(#[cfg(feature = "arrayvec")] [T: Finalize, const N: usize] arrayvec::ArrayVec<T, N>);
 
-#[cfg(feature = "icu")]
-impl Finalize for icu_locale_core::Locale {}
-
-#[cfg(feature = "either")]
-impl<L: Finalize, R: Finalize> Finalize for either::Either<L, R> {}
-
-#[cfg(feature = "arrayvec")]
-impl<T: Finalize, const N: usize> Finalize for arrayvec::ArrayVec<T, N> {}
-
+// Unsized: `custom` requires `Self: Sized`, so these keep the default; it
+// can never be asked of them.
+impl Finalize for str {}
 #[cfg(feature = "std")]
 impl Finalize for std::path::Path {}
-#[cfg(feature = "std")]
-impl Finalize for std::path::PathBuf {}
-#[cfg(feature = "std")]
-impl Finalize for std::time::Instant {}
-#[cfg(feature = "std")]
-impl Finalize for std::time::SystemTime {}
+
+empty_finalize!(#[cfg(feature = "std")] [] std::path::PathBuf);
+empty_finalize!(#[cfg(feature = "std")] [] std::time::Instant);
+empty_finalize!(#[cfg(feature = "std")] [] std::time::SystemTime);
