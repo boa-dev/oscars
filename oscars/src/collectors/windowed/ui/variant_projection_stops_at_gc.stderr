@@ -1,0 +1,16 @@
+error[E0308]: mismatched types
+  --> src/collectors/windowed/ui/variant_projection_stops_at_gc.rs:23:21
+   |
+23 |         let slots = variant!(through_gc, Kind::Slots); // ERROR: a `Gc`, not a `Kind`
+   |                     ^^^^^^^^^----------^^^^^^^^^^^^^^
+   |                     |        |
+   |                     |        this expression has type `&oscars::windowed::Write<oscars::windowed::Gc<'_, Kind>>`
+   |                     expected `Gc<'_, Kind>`, found `Kind`
+   |
+   = note: expected struct `oscars::windowed::Gc<'_, Kind>`
+                found enum `Kind`
+   = note: this error originates in the macro `variant` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider dereferencing to access the inner value using the `Deref` trait
+   |
+23 |         let slots = variant!(&***through_gc, Kind::Slots); // ERROR: a `Gc`, not a `Kind`
+   |                              ++++

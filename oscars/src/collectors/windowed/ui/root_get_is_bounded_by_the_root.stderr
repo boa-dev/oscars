@@ -1,0 +1,11 @@
+error[E0597]: `root` does not live long enough
+  --> src/collectors/windowed/ui/root_get_is_bounded_by_the_root.rs:10:13
+   |
+ 8 |         let gc = {
+   |             -- borrow later stored here
+ 9 |             let root = mc.root(mc.alloc(7u32));
+   |                 ---- binding `root` declared here
+10 |             root.get() // ERROR: `root` is dropped while borrowed
+   |             ^^^^ borrowed value does not live long enough
+11 |         };
+   |         - `root` dropped here while still borrowed

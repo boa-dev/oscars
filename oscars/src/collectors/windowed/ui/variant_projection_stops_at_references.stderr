@@ -1,0 +1,13 @@
+error: cannot explicitly borrow within an implicitly-borrowing pattern
+  --> src/collectors/windowed/ui/variant_projection_stops_at_references.rs:18:21
+   |
+18 |         let slots = variant!(through_ref, Kind::Slots); // ERROR: behind a reference
+   |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ occurs within macro expansion
+   |
+   = note: for more information, see <https://doc.rust-lang.org/reference/patterns.html#binding-modes>
+   = note: this error originates in the macro `variant` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: match on the reference with a reference pattern to avoid implicitly borrowing
+  --> src/collectors/traced/barrier.rs
+   |
+   |                 __inner: &$variant(ref __field),
+   |                          +

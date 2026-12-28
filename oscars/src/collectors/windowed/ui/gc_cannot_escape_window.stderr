@@ -1,0 +1,8 @@
+error: lifetime may not live long enough
+  --> src/collectors/windowed/ui/gc_cannot_escape_window.rs:12:36
+   |
+12 |     let _escaped = ctx.mutate(|mc| mc.alloc(Leaf(1))); // ERROR
+   |                                --- ^^^^^^^^^^^^^^^^^ returning this value requires that `'1` must outlive `'2`
+   |                                | |
+   |                                | return type of closure is oscars::windowed::Gc<'2, Leaf>
+   |                                has type `MutationContext<'1>`

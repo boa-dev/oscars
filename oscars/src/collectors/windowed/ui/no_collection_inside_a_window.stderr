@@ -1,0 +1,11 @@
+error[E0502]: cannot borrow `ctx` as mutable because it is also borrowed as immutable
+  --> src/collectors/windowed/ui/no_collection_inside_a_window.rs:14:16
+   |
+14 |     ctx.mutate(|mc| {
+   |     --- ------ ^^^^ mutable borrow occurs here
+   |     |   |
+   |     |   immutable borrow later used by call
+   |     immutable borrow occurs here
+15 |         let _gc = mc.alloc(Leaf(1));
+16 |         ctx.collect(); // ERROR: &mut while the window holds &
+   |         --- second borrow occurs due to use of `ctx` in closure

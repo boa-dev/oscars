@@ -115,6 +115,24 @@ impl<T: core::fmt::Debug + ?Sized> core::fmt::Debug for Write<T> {
 /// rejects when `S` is behind a reference, so it is safe. An enum variant
 /// fails to compile (the pattern is refutable); use
 /// [`variant!`](crate::variant) for those.
+///
+/// ```
+/// # #[cfg(feature = "windowed")] {
+/// use oscars::windowed::{Finalize, GcContext, GcRefCell, Trace, field};
+///
+/// #[derive(Trace, Finalize)]
+/// struct Env {
+///     slots: GcRefCell<Vec<u32>>,
+/// }
+///
+/// let ctx = GcContext::default();
+/// ctx.mutate(|mc| {
+///     let env = mc.alloc(Env { slots: GcRefCell::new(Vec::new()) });
+///     field!(env.write(), Env, slots).borrow_mut().push(1);
+///     assert_eq!(*env.slots.borrow(), [1]);
+/// });
+/// # }
+/// ```
 #[macro_export]
 macro_rules! field {
     ($write:expr, $type:path, $field:tt) => {
@@ -143,6 +161,27 @@ macro_rules! field {
 /// inline in the enum the `Write` covers, a tuple-variant pattern never
 /// goes through `Deref`, and edition 2024 rejects it when `E` is behind a
 /// reference.
+///
+/// ```
+/// # #[cfg(feature = "windowed")] {
+/// use oscars::windowed::{Finalize, GcContext, GcRefCell, Trace, variant};
+///
+/// #[derive(Trace, Finalize)]
+/// enum Env {
+///     Empty,
+///     Slots(GcRefCell<Vec<u32>>),
+/// }
+///
+/// let ctx = GcContext::default();
+/// ctx.mutate(|mc| {
+///     let env = mc.alloc(Env::Slots(GcRefCell::new(Vec::new())));
+///     if let Some(slots) = variant!(env.write(), Env::Slots) {
+///         slots.borrow_mut().push(1);
+///     }
+///     assert!(variant!(mc.alloc(Env::Empty).write(), Env::Slots).is_none());
+/// });
+/// # }
+/// ```
 #[macro_export]
 macro_rules! variant {
     ($write:expr, $variant:path) => {
