@@ -1,5 +1,7 @@
 [tools]
 "aqua:nushell/nushell" = "0.101.0"
+# The version CI installs.
+cargo-nextest = "0.9.154"
 
 [tasks.install-tools]
 hide = true
@@ -19,6 +21,44 @@ description = "Check and install Miri if missing"
 run = "nu {{config_root}}/etc/rust/ensure-miri.nu"
 
 [tasks."test"]
-description = "Run tests with Miri"
+description = "Run the integration tests with Miri"
 depends = ["miri:setup"]
-run = "cargo +nightly miri test"
+# Without `windowed` the Boa harness target is not built at all.
+run = "cargo +nightly miri test -p oscars --features windowed --test '*'"
+depends_post = ["test:ui"]
+
+[tasks."test:miri"]
+description = "Run every test under Miri, as CI does"
+depends = ["miri:setup"]
+env = { MIRIFLAGS = "-Zmiri-strict-provenance -Zmiri-isolation-error=warn" }
+run = [
+  "cargo +nightly miri test -p oscars --features windowed --test '*'",
+  "MIRIFLAGS=\"$MIRIFLAGS -Zmiri-tree-borrows\" cargo +nightly miri test -p oscars --features windowed --test '*'",
+  "MIRIFLAGS=\"$MIRIFLAGS -Zmiri-ignore-leaks\" cargo +nightly miri test -p oscars --lib --features windowed -- --ignored dropping_a_detached_heap_under_a_pin_keeps_the_pinned_object",
+  "bash {{config_root}}/etc/rust/miri-lib.sh windowed",
+  "bash {{config_root}}/etc/rust/miri-lib.sh all-features",
+]
+
+[tasks."test:ui"]
+description = "Run each collector's compile-fail cases natively, with only that collector built"
+# The toolchain CI pins: the expected errors embed rustc's help text, and on
+# 1.100 trybuild builds the cases without the crate's features.
+run = [
+  "cargo +1.97.1 test -p oscars --lib --features windowed tests::ui",
+  "cargo +1.97.1 test -p oscars --lib --features mark_sweep_branded tests::ui",
+]
+
+[tasks."harness"]
+description = "Run the full Boa integration harness, natively"
+run = "cargo test --features windowed --test boa_harness"
+
+[tasks."harness:miri"]
+description = "Run the memory-relevant harness layers (mini-engine, rooting) under Miri"
+depends = ["miri:setup"]
+# Miri cannot see a use-after-free within a pool anyway, so a clean run
+# here is weaker evidence than it looks.
+run = "cargo +nightly miri test --features windowed --test boa_harness"
+
+[tasks."harness:report"]
+description = "Count the brand bypasses in the boa checkout beside this one"
+run = "cargo test --features windowed --test boa_harness census -- --ignored --nocapture"

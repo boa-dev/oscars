@@ -35,6 +35,12 @@ name = "arena2_vs_boa_gc"
 harness = false
 required-features = ["mark_sweep2"]
 
+# Without this, `cargo test` builds the harness with the feature off, every
+# module compiles to nothing, and it reports a vacuous "ok. 0 passed".
+[[test]]
+name = "boa_harness"
+required-features = ["windowed"]
+
 [features]
 default = ["mark_sweep"]
 std = []

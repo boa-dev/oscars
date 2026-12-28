@@ -48,6 +48,32 @@ jobs:
         run: cargo test --all-features
       - name: Run tests (no default features)
         run: cargo test --no-default-features
+      # `windowed` alone, with and without `std`: `--all-features` also
+      # turns on the stats features and the other collectors. The
+      # compile-fail cases need the pinned toolchain; the `ui` job runs them.
+      - name: Run tests (windowed)
+        run: cargo test -p oscars --features windowed,std -- --skip tests::ui
+      - name: Run tests (windowed, no std)
+        run: cargo test -p oscars --features windowed -- --skip tests::ui
+
+  ui:
+    name: Compile-fail cases (${{ matrix.collector }})
+    runs-on: ubuntu-latest
+    # Each collector alone: with another collector built, rustc spells the
+    # shared type names by path and the expected errors change.
+    strategy:
+      matrix:
+        collector: [windowed, mark_sweep_branded]
+    steps:
+      - uses: actions/checkout@v6
+      # Pinned: the expected errors embed rustc's help text, and on 1.100
+      # trybuild builds the cases without the crate's features.
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ui-${{ matrix.collector }}
+      - name: Run the compile-fail cases
+        run: cargo test -p oscars --lib --features ${{ matrix.collector }} tests::ui
 
   miri:
     name: Miri
@@ -66,8 +92,50 @@ jobs:
           key: miri
       - name: Set up Miri
         run: cargo +nightly miri setup
-      - name: Run tests under Miri
-        run: cargo +nightly miri test -p oscars --all-features
+      - name: Run the integration tests under Miri (Stacked Borrows)
+        run: cargo +nightly miri test -p oscars --features windowed --test '*'
+      - name: Run the integration tests under Miri (Tree Borrows)
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-isolation-error=warn -Zmiri-tree-borrows
+        run: cargo +nightly miri test -p oscars --features windowed --test '*'
+      # Ignored under Miri elsewhere: it leaks the heap by design.
+      - name: Run the leaking lib tests under Miri
+        id: miri-leaks
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-isolation-error=warn -Zmiri-ignore-leaks
+        run: >-
+          cargo +nightly miri test -p oscars --lib --features windowed --
+          --ignored dropping_a_detached_heap_under_a_pin_keeps_the_pinned_object
+
+  miri-lib:
+    name: Miri lib tests (${{ matrix.set }}, ${{ matrix.partition }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One job per set: at `-j 4` each set takes under 4 minutes of Miri
+    # locally, well under 20 in CI. Split a set as it grows.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { set: all-features, partition: 1/1 }
+          - { set: windowed, partition: 1/1 }
+    env:
+      MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-isolation-error=warn
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri-lib-${{ matrix.set }}
+      - name: Set up Miri
+        run: cargo +nightly miri setup
+      - name: Run the lib tests under Miri
+        run: bash etc/rust/miri-lib.sh ${{ matrix.set }} -j 4 --partition hash:${{ matrix.partition }}
 
   docs:
     name: Documentation
