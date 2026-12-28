@@ -15,14 +15,14 @@ dependency = "git+https://github.com/boa-dev/oscars.git?branch=main"
 
 # Features `boa_gc` names on the `oscars` dependency, directly or via its own
 # feature table (`oscars?/<name>`).
-# Boa also requires `sticky` and `immix`; they are not listed here because
-# `sticky` arrives with the sticky series and `immix` with PR 6.
+# Boa also requires `sticky`, which this crate does not provide yet.
 [features]
 required = [
     "windowed",
     "std",
     "scan-stats",
     "heap-stats",
+    "immix",
     "thin-vec",
     "icu",
     "either",

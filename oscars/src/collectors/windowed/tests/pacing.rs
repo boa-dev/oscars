@@ -36,10 +36,12 @@ fn root_blobs(mc: MutationContext<'_>, n: usize) -> Vec<PersistentRoot<BlobFamil
 }
 
 /// Allocations are charged the bytes the heap hands out, header included:
-/// the `mempool3` size class that fits the `GcBox`.
+/// on `mempool3` the size class that fits the `GcBox`, on `immix` its size
+/// rounded up to the granule.
 #[test]
 fn allocations_are_charged_their_size() {
     let (leaf_box, blob_box) = (size_of::<GcBox<Leaf>>(), size_of::<GcBox<Blob>>());
+    #[cfg(not(feature = "immix"))]
     let expected = {
         assert_eq!(
             (leaf_box, blob_box),
@@ -49,6 +51,8 @@ fn allocations_are_charged_their_size() {
         // The 32-byte class fits exactly; 984 rounds up to the 1 KiB class.
         (32, 1024)
     };
+    #[cfg(feature = "immix")]
+    let expected = (leaf_box.next_multiple_of(8), blob_box.next_multiple_of(8));
     let (leaf, blob) = (leaf_bytes(), blob_bytes());
     assert_eq!((leaf, blob), expected, "(Leaf, Blob) charges");
     let both = charge_of(|mc| {
@@ -79,6 +83,9 @@ fn the_first_collection_is_requested_at_the_floor() {
 
 /// A collection hands the pacer the bytes the survivors occupy, and starts
 /// counting the next cycle from zero.
+///
+/// Not on `immix`, which keeps no live byte count.
+#[cfg(not(feature = "immix"))]
 #[test]
 fn a_collection_measures_live_bytes() {
     let blob = blob_bytes();
@@ -171,12 +178,17 @@ fn the_collector_rule_restores_the_heap_limit() {
     ctx.set_collect_trigger(CollectTrigger::CollectorRule);
     assert_eq!(ctx.allowance.limit(), rule, "the rule's allowance restored");
     drop(live);
-    ctx.collect_compacting();
-    assert_eq!(
-        ctx.allowance.limit(),
-        HEAP_LIMIT_FLOOR,
-        "with nothing live the rule's next allowance is the floor"
-    );
+    // `immix` counts the blocks it keeps as live, so its rule never sees
+    // an empty heap.
+    #[cfg(not(feature = "immix"))]
+    {
+        ctx.collect_compacting();
+        assert_eq!(
+            ctx.allowance.limit(),
+            HEAP_LIMIT_FLOOR,
+            "with nothing live the rule's next allowance is the floor"
+        );
+    }
 }
 
 /// After a collection the allowance is the heap limit less the live bytes,
@@ -212,7 +224,9 @@ fn the_heap_limit_follows_the_measured_rates() {
 
 /// Without `std`, the heap limit is twice the live bytes, at least the
 /// floor.
-#[cfg(not(feature = "std"))]
+///
+/// Not on `immix`.
+#[cfg(not(any(feature = "std", feature = "immix")))]
 #[test]
 fn without_std_the_heap_limit_doubles_the_live_bytes() {
     let mut ctx = GcContext::with_config(test_config());

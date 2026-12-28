@@ -48,10 +48,10 @@ jobs:
         run: cargo test --all-features
       - name: Run tests (no default features)
         run: cargo test --no-default-features
-      # `windowed` alone, with and without `std`: `--all-features` also
-      # turns on the stats features and the other collectors. The
+      # `immix` in `--all-features` swaps `windowed`'s backend for one that
+      # never moves, so the backend Boa ships with runs here. The
       # compile-fail cases need the pinned toolchain; the `ui` job runs them.
-      - name: Run tests (windowed)
+      - name: Run tests (windowed on mempool3)
         run: cargo test -p oscars --features windowed,std -- --skip tests::ui
       - name: Run tests (windowed, no std)
         run: cargo test -p oscars --features windowed -- --skip tests::ui

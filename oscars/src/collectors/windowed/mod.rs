@@ -188,7 +188,7 @@ pub struct GcContext {
     poison: Poison,
     /// Every compaction's report, summed, for the tests to check a moving
     /// collection really moved.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "immix")))]
     compactions: Cell<compact::CompactionReport>,
 }
 
@@ -231,7 +231,7 @@ impl GcContext {
             young_boundary: Cell::new(0),
             verify_heap: config.verify_heap,
             poison: config.poison,
-            #[cfg(test)]
+            #[cfg(all(test, not(feature = "immix")))]
             compactions: Cell::new(compact::CompactionReport::default()),
         }
     }
@@ -456,7 +456,7 @@ impl GcContext {
     }
 
     /// Objects moved and pools kept for their pins, over every compaction.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "immix")))]
     #[must_use]
     pub(crate) fn compactions(&self) -> compact::CompactionReport {
         self.compactions.get()

@@ -74,4 +74,5 @@ macro_rules! pinned_borrow {
     };
 }
 
-pinned_borrow!(windowed, feature = "windowed");
+// `immix` backs `windowed` with a heap that never moves anything.
+pinned_borrow!(windowed, all(feature = "windowed", not(feature = "immix")));
