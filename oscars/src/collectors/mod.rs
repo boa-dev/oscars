@@ -22,4 +22,6 @@ mod alloc_error;
 #[cfg(feature = "windowed")]
 pub mod config;
 #[cfg(feature = "windowed")]
+pub mod membalancer;
+#[cfg(feature = "windowed")]
 pub mod traced;

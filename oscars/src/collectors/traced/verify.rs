@@ -8,7 +8,7 @@ use core::ptr::NonNull;
 use rust_alloc::vec::Vec;
 
 use super::id::HeapId;
-use super::mark::{MarkBits, header};
+use super::mark::{MarkBits, Space, header};
 use super::trace::{EdgeCollector, Tracer};
 use super::weak_table::WeakTable;
 
@@ -53,6 +53,50 @@ pub(crate) unsafe fn verify_marked_edges<H: MarkBits>(
         eprintln!("[heap-verify] unmarked edge: {from} -> {to}");
     }
     panic!("[heap-verify] {} dangling edge kinds: {bad:?}", bad.len());
+}
+
+/// After evacuation: every edge out of a live object lands on the start of
+/// a live object. A violation means a `Trace` impl claimed to relocate an
+/// edge it did not rewrite.
+///
+/// # Safety
+/// Every pointer in `live` must be an allocated object of `heap`.
+pub(crate) unsafe fn verify_no_stale_edges<S: Space>(
+    heap: &S,
+    live: impl Iterator<Item = NonNull<u8>>,
+    weaks: &WeakTable,
+    heap_id: HeapId,
+) {
+    let mut bad: Vec<&'static str> = Vec::new();
+    for ptr in live {
+        // SAFETY: guaranteed by the caller.
+        let referrer = unsafe { header::<S::Header>(ptr) };
+        if referrer.is_dead() {
+            continue;
+        }
+        // SAFETY: checked not dead above.
+        let stale = unsafe { edges_of(referrer, ptr, weaks, heap_id) }.any(|edge| {
+            // SAFETY: read only once known to be a live object's start.
+            heap.live_slot_at(edge.addr().get()).is_none()
+                || unsafe { header::<S::Header>(edge) }.is_dead()
+        });
+        if stale {
+            bad.push((referrer.vtable().type_name)());
+        }
+    }
+    if bad.is_empty() {
+        return;
+    }
+    bad.sort_unstable();
+    bad.dedup();
+    #[cfg(feature = "std")]
+    for from in &bad {
+        eprintln!("[heap-verify] stale edge after compaction from {from}");
+    }
+    panic!(
+        "[heap-verify] {} types kept stale edges: {bad:?}",
+        bad.len()
+    );
 }
 
 /// The edges `Trace` reports for the object at `ptr`.

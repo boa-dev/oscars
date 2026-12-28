@@ -1,4 +1,4 @@
-// `windowed`-only tests: allocation and slot reuse.
+// `windowed`-only tests: allocation, slot reuse and pause stats.
 
 use super::*;
 
@@ -27,10 +27,10 @@ fn values_larger_than_a_slab_allocate() {
     let root = ctx.mutate(|mc| {
         mc.root_persistent::<BigFamily>(mc.alloc(Big(Rc::clone(&drops), [7; 70_000])))
     });
-    ctx.collect();
+    ctx.collect_compacting();
     ctx.mutate(|mc| assert_eq!(root.fetch(&mc).1[69_999], 7));
     drop(root);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 1);
 }
 
@@ -103,4 +103,17 @@ fn freed_slots_are_reused() {
             assert_eq!(root.fetch(&mc).0, *i);
         }
     });
+}
+
+/// Each collection's pause is recorded under its kind: `collect` compacts,
+/// `collect_at_safepoint` never moves.
+#[test]
+fn pauses_are_recorded_per_kind() {
+    let mut ctx = GcContext::with_config(test_config());
+    ctx.collect_compacting();
+    ctx.collect_compacting();
+    // SAFETY: no handle is live outside the root table.
+    unsafe { ctx.collect_at_safepoint(|_| {}) };
+    let stats = ctx.gc_stats();
+    assert_eq!((stats.compacting.count(), stats.non_moving.count()), (2, 1));
 }

@@ -223,3 +223,254 @@ impl Finalize for std::path::Path {}
 empty_finalize!(#[cfg(feature = "std")] [] std::path::PathBuf);
 empty_finalize!(#[cfg(feature = "std")] [] std::time::Instant);
 empty_finalize!(#[cfg(feature = "std")] [] std::time::SystemTime);
+
+#[cfg(feature = "windowed")]
+pub use pauses::PauseStats;
+#[cfg(feature = "windowed")]
+pub(crate) use pauses::{MutatorClock, Timer};
+
+/// Collection timing for `windowed`. Without `std` there is no clock, so
+/// every reading is zero.
+#[cfg(feature = "windowed")]
+mod pauses {
+    #[cfg(feature = "std")]
+    use core::cell::Cell;
+
+    /// Pause histogram buckets: exact below 8 ns, then 8 log-linear buckets
+    /// per power of two, so a percentile is off by at most 1/8 of its value.
+    const SUB_BUCKETS: u32 = 8;
+    const BUCKETS: usize = (SUB_BUCKETS as usize) * 62;
+
+    /// Histogram bucket of a pause of `nanos`.
+    fn bucket_of(nanos: u64) -> usize {
+        if nanos < u64::from(SUB_BUCKETS) {
+            return nanos as usize;
+        }
+        let exp = 63 - nanos.leading_zeros(); // >= 3
+        let sub = (nanos >> (exp - 3)) & u64::from(SUB_BUCKETS - 1);
+        (SUB_BUCKETS * (exp - 2)) as usize + sub as usize
+    }
+
+    /// Smallest pause that falls in `bucket`, for `bucket < BUCKETS`.
+    fn bucket_floor(bucket: usize) -> u64 {
+        let sub_buckets = SUB_BUCKETS as usize;
+        if bucket < sub_buckets {
+            return bucket as u64;
+        }
+        let exp = (bucket / sub_buckets + 2) as u32;
+        let sub = (bucket % sub_buckets) as u64;
+        (u64::from(SUB_BUCKETS) + sub) << (exp - 3)
+    }
+
+    /// Pauses of one kind of collection. Fixed size however many collections
+    /// run: percentiles come from a log-linear histogram.
+    #[derive(Clone, Debug)]
+    pub struct PauseStats {
+        count: u64,
+        total_nanos: u64,
+        max_nanos: u64,
+        histogram: [u64; BUCKETS],
+    }
+
+    impl Default for PauseStats {
+        fn default() -> Self {
+            Self {
+                count: 0,
+                total_nanos: 0,
+                max_nanos: 0,
+                histogram: [0; BUCKETS],
+            }
+        }
+    }
+
+    impl PauseStats {
+        pub(crate) fn record(&mut self, nanos: u64) {
+            self.count += 1;
+            self.total_nanos += nanos;
+            self.max_nanos = self.max_nanos.max(nanos);
+            self.histogram[bucket_of(nanos)] += 1;
+        }
+
+        /// Collections of this kind.
+        #[must_use]
+        pub fn count(&self) -> u64 {
+            self.count
+        }
+
+        /// Sum of their pauses.
+        #[must_use]
+        pub fn total_nanos(&self) -> u64 {
+            self.total_nanos
+        }
+
+        /// Longest pause.
+        #[must_use]
+        pub fn max_nanos(&self) -> u64 {
+            self.max_nanos
+        }
+
+        /// The `percent`-th percentile pause (nearest rank), or 0 with no
+        /// samples. Rounded up to its histogram bucket's upper end, so at most
+        /// 1/8 above the true value, and never above [`max_nanos`](Self::max_nanos).
+        #[must_use]
+        pub fn percentile(&self, percent: u32) -> u64 {
+            if self.count == 0 {
+                return 0;
+            }
+            let rank = (self.count * u64::from(percent.min(100)))
+                .div_ceil(100)
+                .max(1);
+            let mut seen = 0;
+            for (bucket, &n) in self.histogram.iter().enumerate() {
+                seen += n;
+                if seen >= rank {
+                    let ceiling = if bucket + 1 < BUCKETS {
+                        bucket_floor(bucket + 1) - 1
+                    } else {
+                        u64::MAX
+                    };
+                    return ceiling.min(self.max_nanos);
+                }
+            }
+            self.max_nanos
+        }
+
+        #[must_use]
+        pub fn p50(&self) -> u64 {
+            self.percentile(50)
+        }
+
+        #[must_use]
+        pub fn p99(&self) -> u64 {
+            self.percentile(99)
+        }
+
+        /// Adds `other`'s pauses to these.
+        #[cfg_attr(not(feature = "windowed"), allow(dead_code))]
+        pub(crate) fn merge(&mut self, other: &Self) {
+            self.count += other.count;
+            self.total_nanos += other.total_nanos;
+            self.max_nanos = self.max_nanos.max(other.max_nanos);
+            for (mine, theirs) in self.histogram.iter_mut().zip(&other.histogram) {
+                *mine += theirs;
+            }
+        }
+    }
+
+    /// `count=.. total_ms=.. max_ms=.. p50_ms=.. p99_ms=..`, the fields of
+    /// the `[gc-pause]` and `[gc-kind]` lines.
+    impl core::fmt::Display for PauseStats {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let ms = |nanos: u64| nanos as f64 / 1e6;
+            write!(
+                f,
+                "count={} total_ms={:.3} max_ms={:.3} p50_ms={:.3} p99_ms={:.3}",
+                self.count,
+                ms(self.total_nanos),
+                ms(self.max_nanos),
+                ms(self.p50()),
+                ms(self.p99()),
+            )
+        }
+    }
+
+    /// Timer for one collection.
+    pub(crate) struct Timer {
+        #[cfg(feature = "std")]
+        start: std::time::Instant,
+    }
+
+    impl Timer {
+        pub(crate) fn start() -> Self {
+            #[cfg(feature = "std")]
+            {
+                Self {
+                    start: std::time::Instant::now(),
+                }
+            }
+            #[cfg(not(feature = "std"))]
+            Self {}
+        }
+
+        /// Nanoseconds since the start.
+        pub(crate) fn total(&self) -> u64 {
+            #[cfg(feature = "std")]
+            {
+                nanos(self.start.elapsed())
+            }
+            #[cfg(not(feature = "std"))]
+            0
+        }
+    }
+
+    /// When the mutator last resumed: the end of the previous collection,
+    /// or the context's creation. Pacing divides allocation by this time.
+    pub(crate) struct MutatorClock {
+        #[cfg(feature = "std")]
+        since: Cell<std::time::Instant>,
+    }
+
+    impl MutatorClock {
+        pub(crate) fn new() -> Self {
+            Self {
+                #[cfg(feature = "std")]
+                since: Cell::new(std::time::Instant::now()),
+            }
+        }
+
+        /// Nanoseconds the mutator ran before `timer` started. `windowed`
+        /// paces on it only with `std`.
+        #[cfg_attr(not(feature = "std"), allow(dead_code))]
+        pub(crate) fn ran_before(&self, timer: &Timer) -> u64 {
+            #[cfg(feature = "std")]
+            {
+                nanos(timer.start.saturating_duration_since(self.since.get()))
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                let _ = timer;
+                0
+            }
+        }
+
+        /// The mutator resumes now.
+        pub(crate) fn resume(&self) {
+            #[cfg(feature = "std")]
+            self.since.set(std::time::Instant::now());
+        }
+    }
+
+    /// `d` in whole nanoseconds, saturating.
+    #[cfg(feature = "std")]
+    fn nanos(d: core::time::Duration) -> u64 {
+        u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::PauseStats;
+
+        /// Pause percentiles come from a fixed-size histogram, at most 1/8
+        /// above the true value and never below it.
+        #[test]
+        fn pause_percentiles_are_bounded_and_close() {
+            let mut pauses = PauseStats::default();
+            for nanos in 1..=1000u64 {
+                pauses.record(nanos * 1000);
+            }
+            for (percent, truth) in [(50, 500_000u64), (99, 990_000)] {
+                let p = pauses.percentile(percent);
+                assert!(
+                    p >= truth && p <= truth + truth / 8,
+                    "p{percent} = {p}, true {truth}"
+                );
+            }
+            assert_eq!(pauses.percentile(100), 1_000_000);
+            let mut extreme = PauseStats::default();
+            extreme.record(u64::MAX);
+            extreme.record(0);
+            assert_eq!(extreme.p99(), u64::MAX);
+            assert_eq!(extreme.percentile(50), 0);
+        }
+    }
+}

@@ -9,6 +9,7 @@ use rust_alloc::rc::Rc;
 use rust_alloc::vec::Vec;
 
 mod basics;
+mod compaction;
 mod finalize;
 mod pacing;
 
@@ -26,6 +27,8 @@ fn ui() {
     t.compile_fail("src/collectors/windowed/ui/*.rs");
 }
 
+// ---- hooks the shared tests call ------------------------------------------
+
 /// Bytes `f`'s allocations are charged on this heap backend, in a fresh
 /// context.
 fn charge_of(f: impl for<'gc> FnOnce(MutationContext<'gc>)) -> usize {
@@ -41,12 +44,23 @@ fn leaf_bytes() -> usize {
     })
 }
 
+fn assert_evacuated_around_pins(ctx: &GcContext) {
+    let report = ctx.compactions();
+    assert!(
+        report.moved > 0 && report.kept_by_pins > 0,
+        "precondition: compaction moved objects and kept pools for their pins: {report:?}"
+    );
+}
+
 /// The tests both collectors share, from `collectors/shared_tests/`.
 mod shared {
     use super::*;
 
     mod basics {
         include!("../../shared_tests/basics.rs");
+    }
+    mod compaction {
+        include!("../../shared_tests/compaction.rs");
     }
     mod finalize {
         include!("../../shared_tests/finalize.rs");

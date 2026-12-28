@@ -20,6 +20,16 @@
 //! - **The allocator checks alignment, rejects oversize, and detects double
 //!   frees.**
 //!
+//! - **[`collect_compacting`](GcContext::collect_compacting) compacts;
+//!   [`collect`](GcContext::collect) does not move anything.** After the
+//!   sweep, live objects in sparse slabs move into denser ones of the same
+//!   size class and every reference is rewritten: the root and weak tables
+//!   by index, heap edges through [`Trace::relocate`]. Relocation is opt-in
+//!   per type (`#[derive(Trace)]` opts in); anything reached through an
+//!   edge that cannot be rewritten — a type that has not opted in, an `Rc`,
+//!   a hash-map key, an unsized handle, a conservative word — is pinned and
+//!   stays put.
+//!
 //! A finalizer may revive a dead object by storing it where marking reaches
 //! it: when any finalizer ran, the collection marks again from the roots
 //! and keeps whatever that reaches. A finalizer or `Drop` must not allocate
@@ -49,12 +59,16 @@
 //! ```
 
 mod collect;
+mod compact;
 mod detached;
 mod gc;
+mod gc_stats;
 mod heap;
 mod mutation;
 mod pacing;
 mod root;
+#[cfg(feature = "heap-stats")]
+mod stats;
 mod weak;
 mod weak_map;
 
@@ -62,16 +76,24 @@ mod weak_map;
 mod tests;
 
 pub use crate::collectors::alloc_error::AllocError;
-pub use crate::collectors::config::{ConfigError, GcConfig, Poison};
+pub use crate::collectors::config::{CollectTrigger, ConfigError, GcConfig, Poison};
+#[cfg(feature = "std")]
+pub use crate::collectors::membalancer::Pacing;
+pub use crate::collectors::membalancer::Tuning;
+#[cfg(feature = "scan-stats")]
+pub use crate::collectors::traced::ScanStats;
 pub use crate::collectors::traced::{
     EdgeStack, Finalize, GcCell, GcPointer, GcRef, GcRefCell, GcRefMut, HeapId, Mutator, ObjectId,
-    PersistentRoot, RootHandle, RootPin, Rootable, Trace, TracedRef, Tracer, Write, field, unsize,
-    variant,
+    PersistentRoot, Relocator, RootHandle, RootPin, Rootable, Trace, TracedRef, Tracer, Write,
+    field, unsize, variant,
 };
 pub use detached::DetachedContext;
 pub use gc::Gc;
+pub use gc_stats::{GcStats, PauseStats};
 pub use mutation::MutationContext;
 pub use root::Root;
+#[cfg(feature = "heap-stats")]
+pub use stats::{EdgeLocality, Generations, HeapStats};
 pub use weak::{Ephemeron, PersistentWeak, Weak};
 pub use weak_map::{WeakMap, WeakSet};
 
@@ -85,10 +107,14 @@ use rust_alloc::vec::Vec;
 
 use gc::GcBox;
 
+use crate::collectors::common::MutatorClock;
+#[cfg(feature = "heap-stats")]
+use crate::collectors::traced::mark::MarkObserver;
 use crate::collectors::traced::mark::{EphemeronEntry, Space};
+use crate::collectors::traced::trace::CompactingRoots;
 use crate::collectors::traced::weak_table::WeakTable;
 use crate::collectors::traced::{IdCounter, RootTable};
-use pacing::{Allowance, HEAP_LIMIT_FLOOR};
+use pacing::{Allowance, Pacer};
 
 impl Space for Heap {
     type Header = gc::GcHeader;
@@ -96,6 +122,30 @@ impl Space for Heap {
     #[inline]
     fn live_slot_at(&self, word: usize) -> Option<NonNull<u8>> {
         Heap::live_slot_at(self, word)
+    }
+}
+
+/// What marking records besides marks: edge locality with `heap-stats`.
+#[cfg(feature = "heap-stats")]
+type Locality = stats::LocalityProbe;
+#[cfg(not(feature = "heap-stats"))]
+type Locality = ();
+
+#[cfg(feature = "heap-stats")]
+impl MarkObserver<Heap> for stats::LocalityProbe {
+    #[inline]
+    fn tracing(&mut self, ptr: NonNull<u8>) {
+        self.current = Some(ptr);
+    }
+
+    #[inline]
+    fn probing(&mut self, ptr: NonNull<u8>) {
+        self.current = Some(ptr);
+    }
+
+    #[inline]
+    fn reached(&mut self, heap: &Heap, ptr: NonNull<u8>, newly_marked: bool) {
+        self.record(heap, ptr, newly_marked);
     }
 }
 
@@ -116,12 +166,30 @@ pub struct GcContext {
     weaks: RefCell<WeakTable>,
     next_alloc_id: IdCounter,
     collections: Cell<usize>,
+    #[cfg(feature = "scan-stats")]
+    scan_stats: Cell<ScanStats>,
+    #[cfg(feature = "heap-stats")]
+    heap_stats: Cell<HeapStats>,
+    #[cfg(feature = "heap-stats")]
+    alloc_order: RefCell<stats::AllocOrder>,
+    /// `next_alloc_id` at the end of the previous collection.
+    #[cfg(feature = "heap-stats")]
+    young_boundary: Cell<u64>,
+    pacer: RefCell<Pacer>,
     collect_requested: Cell<bool>,
     allowance: Allowance,
+    /// When the mutator resumed: the next collection samples its run time.
+    mutator: MutatorClock,
+    /// Pauses per kind of collection.
+    stats: RefCell<GcStats>,
     /// [`GcConfig::verify_heap`].
     verify_heap: bool,
     /// [`GcConfig::poison`].
     poison: Poison,
+    /// Every compaction's report, summed, for the tests to check a moving
+    /// collection really moved.
+    #[cfg(test)]
+    compactions: Cell<compact::CompactionReport>,
 }
 
 impl Default for GcContext {
@@ -139,6 +207,7 @@ impl GcContext {
     /// A context built and diagnosed as `config` says.
     #[must_use]
     pub fn with_config(config: GcConfig) -> Self {
+        let pacer = Pacer::new(config.tuning);
         Self {
             heap_id: HeapId::fresh(),
             heap: RefCell::new(Heap::default().with_page_size(config.page_size.get())),
@@ -148,9 +217,22 @@ impl GcContext {
             next_alloc_id: IdCounter::default(),
             collections: Cell::new(0),
             collect_requested: Cell::new(false),
-            allowance: Allowance::new(HEAP_LIMIT_FLOOR),
+            allowance: Allowance::new(pacer.allowance()),
+            pacer: RefCell::new(pacer),
+            mutator: MutatorClock::new(),
+            stats: RefCell::new(GcStats::default()),
+            #[cfg(feature = "scan-stats")]
+            scan_stats: Cell::new(ScanStats::default()),
+            #[cfg(feature = "heap-stats")]
+            heap_stats: Cell::new(HeapStats::default()),
+            #[cfg(feature = "heap-stats")]
+            alloc_order: RefCell::new(stats::AllocOrder::default()),
+            #[cfg(feature = "heap-stats")]
+            young_boundary: Cell::new(0),
             verify_heap: config.verify_heap,
             poison: config.poison,
+            #[cfg(test)]
+            compactions: Cell::new(compact::CompactionReport::default()),
         }
     }
 
@@ -168,6 +250,8 @@ impl GcContext {
             next_alloc_id: &self.next_alloc_id,
             collect_requested: &self.collect_requested,
             allowance: &self.allowance,
+            #[cfg(feature = "heap-stats")]
+            alloc_order: &self.alloc_order,
             heap_id: self.heap_id,
             _brand: PhantomData,
         })
@@ -179,7 +263,16 @@ impl GcContext {
     /// inside [`mutate`](Self::mutate) a borrow-check error, which in turn is
     /// what guarantees no unrooted `Gc` is ever live across a collection.
     pub fn collect(&mut self) {
-        self.collect_impl(|_| {});
+        self.collect_impl(|_| {}, None::<fn(&mut Relocator<'_>)>);
+    }
+
+    /// [`collect`](Self::collect), then compacts: live objects in sparse
+    /// pools move into denser ones so the emptied pools are released.
+    ///
+    /// `&mut self` also guarantees that the root table and the heap hold
+    /// every reference compaction has to rewrite.
+    pub fn collect_compacting(&mut self) {
+        self.collect_impl(|_| {}, Some(|_: &mut Relocator<'_>| {}));
     }
 
     /// Collects from inside a long-lived mutation window, tracing the
@@ -210,24 +303,59 @@ impl GcContext {
     /// the value if the key died.
     ///
     /// Never moves objects, so a handle reachable from `trace_roots` only
-    /// transitively stays valid.
+    /// transitively stays valid. See
+    /// [`collect_at_safepoint_compacting`](Self::collect_at_safepoint_compacting)
+    /// for the variant that compacts.
     pub unsafe fn collect_at_safepoint<F>(&self, trace_roots: F)
     where
         F: FnOnce(&mut Tracer<'_>),
     {
-        self.collect_impl(trace_roots);
+        self.collect_impl(trace_roots, None::<fn(&mut Relocator<'_>)>);
     }
 
-    /// Collects only if a collection was requested, clearing the request.
+    /// [`collect_at_safepoint`](Self::collect_at_safepoint), then compacts
+    /// like [`collect_compacting`](Self::collect_compacting).
+    ///
+    /// `roots` is the embedder's own state (VM stack, frames, realm) as one
+    /// value. It is traced, then everything `pinned` reports is traced
+    /// pinned, the heap is collected and compacted, and `roots` is rewritten
+    /// in place through its [`Trace::relocate`], which must rewrite exactly
+    /// the edges its `trace` reported ([`Relocator::forward`] serves
+    /// addresses the embedder encodes itself). Edges `pinned` reports, or
+    /// that are reported conservatively, do not move.
+    ///
+    /// Neither `roots`' `Trace` impl nor `pinned` may allocate or open a
+    /// window on this context.
+    ///
+    /// # Safety
+    ///
+    /// Everything [`collect_at_safepoint`](Self::collect_at_safepoint)
+    /// requires, and more, because objects move: every heap reference held
+    /// outside the heap — a `Gc` in a Rust local, a raw or tagged address,
+    /// a `&T` borrowed from a heap object — MUST be reported by `roots`
+    /// itself (not merely be reachable from it) and be rewritten by its
+    /// `relocate`, or be reported by `pinned`. Anything else is left
+    /// pointing at the object's old slot.
+    pub unsafe fn collect_at_safepoint_compacting<R, P>(&self, roots: &mut R, pinned: P)
+    where
+        R: Trace + ?Sized,
+        P: FnOnce(&mut Tracer<'_>),
+    {
+        let roots = CompactingRoots::new(roots);
+        self.collect_impl(roots.trace(pinned), Some(roots.relocate()));
+    }
+
+    /// Collects only if a collection was requested, clearing the request,
+    /// and compacts like [`collect_compacting`](Self::collect_compacting).
     ///
     /// This is the **safepoint**: call it between mutation windows, e.g. once
     /// per iteration of an interpreter loop. Returns whether it collected.
     ///
-    /// Requests come from [`MutationContext::request_collect`] or from
-    /// allocation past a fixed number of bytes since the last collection.
+    /// Requests come from [`MutationContext::request_collect`] or from the
+    /// [`CollectTrigger`] (see [`set_collect_trigger`](Self::set_collect_trigger)).
     pub fn safepoint(&mut self) -> bool {
         if self.collect_requested.get() {
-            self.collect();
+            self.collect_compacting();
             true
         } else {
             false
@@ -248,6 +376,56 @@ impl GcContext {
     /// immediate collection.
     pub fn request_collect(&self) {
         self.collect_requested.set(true);
+    }
+
+    /// Sets what requests a collection. [`CollectTrigger::CollectorRule`],
+    /// the default, is the heap limit rule: with `std` MemBalancer's
+    /// square-root rule, without it twice the live bytes, at least 1 MiB
+    /// either way.
+    pub fn set_collect_trigger(&mut self, trigger: CollectTrigger) {
+        let fixed = match trigger {
+            CollectTrigger::CollectorRule => None,
+            CollectTrigger::EveryBytes(bytes) => Some(bytes.get()),
+            CollectTrigger::Never => Some(usize::MAX),
+        };
+        let pacer = self.pacer.get_mut();
+        pacer.set_fixed(fixed);
+        self.allowance.set_limit(pacer.allowance());
+    }
+
+    /// Sets `c`, the heap limit rule's tuning constant, from the next
+    /// collection on, replacing [`GcConfig::tuning`].
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn set_heap_limit_tuning(&mut self, tuning: Tuning) {
+        self.pacer.get_mut().set_tuning(tuning);
+    }
+
+    /// The heap limit rule's inputs and output after the last collection,
+    /// and totals since the context was created.
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn pacing(&self) -> Pacing {
+        self.pacer.borrow().snapshot(self.allowance.charged())
+    }
+
+    /// Cumulative conservative-scan accounting.
+    #[cfg(feature = "scan-stats")]
+    #[must_use]
+    pub fn scan_stats(&self) -> ScanStats {
+        self.scan_stats.get()
+    }
+
+    /// Cumulative fragmentation, occupancy, locality and pause accounting.
+    #[cfg(feature = "heap-stats")]
+    #[must_use]
+    pub fn heap_stats(&self) -> HeapStats {
+        self.heap_stats.get()
+    }
+
+    /// Cumulative pauses per kind of collection.
+    #[must_use]
+    pub fn gc_stats(&self) -> GcStats {
+        self.stats.borrow().clone()
     }
 
     /// Number of completed collections.
@@ -275,6 +453,13 @@ impl GcContext {
     #[must_use]
     pub(crate) fn weak_entry_count(&self) -> usize {
         self.weaks.borrow().live_entries()
+    }
+
+    /// Objects moved and pools kept for their pins, over every compaction.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn compactions(&self) -> compact::CompactionReport {
+        self.compactions.get()
     }
 
     /// Number of registered ephemerons.

@@ -10,6 +10,8 @@ use rust_alloc::vec::Vec;
 use super::gc::{self, GcBox};
 use super::heap::{self, Heap};
 use super::pacing::Allowance;
+#[cfg(feature = "heap-stats")]
+use super::stats;
 use super::{
     AllocError, Ephemeron, Finalize, Gc, Mutator, PersistentRoot, PersistentWeak, Root, RootHandle,
     Rootable, Trace, TracedRef, Weak, weak,
@@ -31,6 +33,8 @@ pub struct MutationContext<'gc> {
     pub(super) next_alloc_id: &'gc IdCounter,
     pub(super) collect_requested: &'gc Cell<bool>,
     pub(super) allowance: &'gc Allowance,
+    #[cfg(feature = "heap-stats")]
+    pub(super) alloc_order: &'gc RefCell<stats::AllocOrder>,
     pub(crate) heap_id: HeapId,
     pub(super) _brand: PhantomData<fn(&'gc ()) -> &'gc ()>,
 }
@@ -75,7 +79,7 @@ impl<'gc> MutationContext<'gc> {
         let ptr = ptr.cast::<GcBox<T>>();
         // SAFETY: freshly claimed, sized and aligned for a `GcBox<T>`.
         unsafe { ptr.write(boxed) };
-        self.count_alloc(bytes);
+        self.count_alloc(ptr.cast::<u8>(), layout.size(), bytes);
         Ok(Gc::from_ptr(ptr))
     }
 
@@ -89,11 +93,13 @@ impl<'gc> MutationContext<'gc> {
         f(&mut heap)
     }
 
-    /// Records an allocation occupying `bytes`, and asks for a collection
-    /// once the allowance since the last one is used up. Serviced at the
-    /// next safepoint, never here.
+    /// Records an allocation of `_size` bytes at `_ptr`, occupying `bytes`,
+    /// and asks for a collection once the allowance since the last one is
+    /// used up. Serviced at the next safepoint, never here.
     #[inline]
-    fn count_alloc(&self, bytes: usize) {
+    fn count_alloc(&self, _ptr: NonNull<u8>, _size: usize, bytes: usize) {
+        #[cfg(feature = "heap-stats")]
+        self.alloc_order.borrow_mut().record(_ptr, _size);
         if self.allowance.charge(bytes) {
             self.collect_requested.set(true);
         }
@@ -143,7 +149,7 @@ impl<'gc> MutationContext<'gc> {
         let raw = raw.cast::<GcBox<core::mem::MaybeUninit<T>>>();
         // SAFETY: freshly claimed, sized and aligned for a `GcBox<T>`.
         unsafe { raw.write(GcBox::new_uninit(alloc_id)) };
-        self.count_alloc(bytes);
+        self.count_alloc(raw.cast::<u8>(), layout.size(), bytes);
 
         // Reserved, so the weak reports dead until the value is written.
         let reserved = Reserved::new(self.weaks);
@@ -325,6 +331,8 @@ impl<'gc> MutationContext<'gc> {
             next_alloc_id: unsafe { &*core::ptr::from_ref(self.next_alloc_id) },
             collect_requested: unsafe { &*core::ptr::from_ref(self.collect_requested) },
             allowance: unsafe { &*core::ptr::from_ref(self.allowance) },
+            #[cfg(feature = "heap-stats")]
+            alloc_order: unsafe { &*core::ptr::from_ref(self.alloc_order) },
             heap_id: self.heap_id,
             _brand: core::marker::PhantomData,
         }

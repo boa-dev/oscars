@@ -1,15 +1,24 @@
 //! `Trace` for primitives and the standard containers.
+//!
+//! Containers trace each owned value with `trace_child` and relocate it with
+//! `relocate_child`, so they are relocatable whatever they hold: a child that
+//! cannot rewrite its own edges gets them pinned instead.
 
 use rust_alloc::vec::Vec;
 
-use super::{Trace, Tracer};
+use super::{Relocator, Trace, Tracer};
 
 macro_rules! empty_trace {
     ($($t:ty),* $(,)?) => {$(
-        // SAFETY: these types contain no `Gc`.
+        // SAFETY: these types contain no `Gc`, so there is nothing to rewrite.
         unsafe impl Trace for $t {
             #[inline]
             fn trace(&self, _: &mut Tracer<'_>) {}
+
+            #[inline]
+            fn is_relocatable(&self) -> bool {
+                true
+            }
 
             #[inline]
             fn needs_finalize() -> bool {
@@ -62,6 +71,11 @@ empty_trace!(
 unsafe impl Trace for str {
     #[inline]
     fn trace(&self, _: &mut Tracer<'_>) {}
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
+    }
 }
 
 /// `run_finalizer` and `finalize_fields` for a container, whose own
@@ -103,7 +117,7 @@ macro_rules! no_finalize {
     };
 }
 
-/// Containers whose elements are reachable through `iter`.
+/// Containers whose elements are reachable through `iter` / `iter_mut`.
 /// Items after the type are added to the impl. `@unsized` omits
 /// `needs_finalize`, which requires `Self: Sized`.
 macro_rules! sequence_trace {
@@ -112,12 +126,24 @@ macro_rules! sequence_trace {
     };
     (@impl $(#[$meta:meta])* [$($generics:tt)*] $t:ty; $($extra:tt)*) => {
         $(#[$meta])*
-        // SAFETY: traces every element.
+        // SAFETY: traces and relocates every element.
         unsafe impl<$($generics)*> Trace for $t {
             #[inline]
             fn trace(&self, tracer: &mut Tracer<'_>) {
                 for v in self.iter() {
-                    v.trace(tracer);
+                    tracer.trace_child(v);
+                }
+            }
+
+            #[inline]
+            fn is_relocatable(&self) -> bool {
+                true
+            }
+
+            #[inline]
+            fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+                for v in self.iter_mut() {
+                    relocator.relocate_child(v);
                 }
             }
 
@@ -158,7 +184,17 @@ sequence_trace!([T: Trace] rust_alloc::boxed::Box<[T]>);
 unsafe impl<T: Trace> Trace for rust_alloc::boxed::Box<T> {
     #[inline]
     fn trace(&self, tracer: &mut Tracer<'_>) {
-        (**self).trace(tracer);
+        tracer.trace_child(&**self);
+    }
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+        relocator.relocate_child(&mut **self);
     }
 
     finalize_owned!(T::needs_finalize(), |this| (**this).run_finalizer());
@@ -188,13 +224,26 @@ empty_trace!(
     core::cell::Cell<f64>,
 );
 
-// SAFETY: traces every key and value.
+// SAFETY: values are traced and relocated; keys are pinned, since a key
+// cannot be rewritten in place without breaking the table.
 unsafe impl<K: Trace, V: Trace, S> Trace for hashbrown::HashMap<K, V, S> {
     #[inline]
     fn trace(&self, tracer: &mut Tracer<'_>) {
         for (k, v) in self {
-            k.trace(tracer);
-            v.trace(tracer);
+            tracer.pinned(|tracer| k.trace(tracer));
+            tracer.trace_child(v);
+        }
+    }
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+        for v in self.values_mut() {
+            relocator.relocate_child(v);
         }
     }
 
@@ -207,13 +256,20 @@ unsafe impl<K: Trace, V: Trace, S> Trace for hashbrown::HashMap<K, V, S> {
     );
 }
 
-// SAFETY: traces every element.
+// SAFETY: every element is pinned, so there is nothing to rewrite.
 unsafe impl<T: Trace, S> Trace for hashbrown::HashSet<T, S> {
     #[inline]
     fn trace(&self, tracer: &mut Tracer<'_>) {
-        for v in self {
-            v.trace(tracer);
-        }
+        tracer.pinned(|tracer| {
+            for v in self {
+                v.trace(tracer);
+            }
+        });
+    }
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
     }
 
     finalize_owned!(T::needs_finalize(), |this| for v in this {
@@ -223,11 +279,21 @@ unsafe impl<T: Trace, S> Trace for hashbrown::HashSet<T, S> {
 
 macro_rules! tuple_trace {
     ($($T:ident . $idx:tt),+) => {
-        // SAFETY: traces every field.
+        // SAFETY: traces and relocates every field.
         unsafe impl<$($T: Trace),+> Trace for ($($T,)+) {
             #[inline]
             fn trace(&self, tracer: &mut Tracer<'_>) {
-                $(self.$idx.trace(tracer);)+
+                $(tracer.trace_child(&self.$idx);)+
+            }
+
+            #[inline]
+            fn is_relocatable(&self) -> bool {
+                true
+            }
+
+            #[inline]
+            fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+                $(relocator.relocate_child(&mut self.$idx);)+
             }
 
             finalize_owned!(false $(|| $T::needs_finalize())+, |this| {
@@ -250,23 +316,35 @@ tuple_trace!(A.0, B.1, C.2, D.3, E.4, F.5, G.6, H.7, I.8, J.9);
 tuple_trace!(A.0, B.1, C.2, D.3, E.4, F.5, G.6, H.7, I.8, J.9, K.10);
 tuple_trace!(A.0, B.1, C.2, D.3, E.4, F.5, G.6, H.7, I.8, J.9, K.10, L.11);
 
-// SAFETY: traces the shared contents.
+// SAFETY: the contents are shared, so they cannot be rewritten through one
+// owner; everything they point at is pinned instead.
 unsafe impl<T: Trace> Trace for rust_alloc::rc::Rc<T> {
     #[inline]
     fn trace(&self, tracer: &mut Tracer<'_>) {
-        (**self).trace(tracer);
+        tracer.pinned(|tracer| (**self).trace(tracer));
+    }
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
     }
 
     no_finalize!();
 }
 
-// SAFETY: traces the referent. Its owner runs its finalizers. `'static`
-// only: a heap object or a `'static` root holding a shorter borrow would
-// trace it after it dangles.
+// SAFETY: the referent is borrowed, so it cannot be rewritten through the
+// reference; everything it points at is pinned instead. Its owner runs its
+// finalizers. `'static` only: a heap object or a `'static` root holding a
+// shorter borrow would trace it after it dangles.
 unsafe impl<T: Trace + ?Sized> Trace for &'static T {
     #[inline]
     fn trace(&self, tracer: &mut Tracer<'_>) {
-        (**self).trace(tracer);
+        tracer.pinned(|tracer| (**self).trace(tracer));
+    }
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
     }
 
     no_finalize!();
@@ -277,8 +355,21 @@ unsafe impl<T: Trace, E: Trace> Trace for Result<T, E> {
     #[inline]
     fn trace(&self, tracer: &mut Tracer<'_>) {
         match self {
-            Ok(v) => v.trace(tracer),
-            Err(e) => e.trace(tracer),
+            Ok(v) => tracer.trace_child(v),
+            Err(e) => tracer.trace_child(e),
+        }
+    }
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+        match self {
+            Ok(v) => relocator.relocate_child(v),
+            Err(e) => relocator.relocate_child(e),
         }
     }
 
@@ -293,15 +384,27 @@ unsafe impl<T: Trace, E: Trace> Trace for Result<T, E> {
 
 #[cfg(feature = "std")]
 mod std_impls {
-    use super::{Trace, Tracer};
+    use super::{Relocator, Trace, Tracer};
 
-    // SAFETY: traces every key and value.
+    // SAFETY: values are traced and relocated; keys are pinned.
     unsafe impl<K: Trace, V: Trace, S> Trace for std::collections::HashMap<K, V, S> {
         #[inline]
         fn trace(&self, tracer: &mut Tracer<'_>) {
             for (k, v) in self {
-                k.trace(tracer);
-                v.trace(tracer);
+                tracer.pinned(|tracer| k.trace(tracer));
+                tracer.trace_child(v);
+            }
+        }
+
+        #[inline]
+        fn is_relocatable(&self) -> bool {
+            true
+        }
+
+        #[inline]
+        fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+            for v in self.values_mut() {
+                relocator.relocate_child(v);
             }
         }
 
@@ -314,13 +417,20 @@ mod std_impls {
         );
     }
 
-    // SAFETY: traces every element.
+    // SAFETY: every element is pinned, so there is nothing to rewrite.
     unsafe impl<T: Trace, S> Trace for std::collections::HashSet<T, S> {
         #[inline]
         fn trace(&self, tracer: &mut Tracer<'_>) {
-            for v in self {
-                v.trace(tracer);
-            }
+            tracer.pinned(|tracer| {
+                for v in self {
+                    v.trace(tracer);
+                }
+            });
+        }
+
+        #[inline]
+        fn is_relocatable(&self) -> bool {
+            true
         }
 
         finalize_owned!(T::needs_finalize(), |this| for v in this {
@@ -336,10 +446,16 @@ unsafe impl<T: Trace + ?Sized> Trace for rust_alloc::rc::Weak<T> {
     #[inline]
     fn trace(&self, _: &mut Tracer<'_>) {}
 
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
+    }
+
     no_finalize!();
 }
 
-// SAFETY: traces the owned or borrowed value. `'static` only, as for `&T`.
+// SAFETY: an owned value is traced and relocated; a borrowed one is shared,
+// so what it points at is pinned instead. `'static` only, as for `&T`.
 unsafe impl<T> Trace for rust_alloc::borrow::Cow<'static, T>
 where
     T: Trace + rust_alloc::borrow::ToOwned + ?Sized,
@@ -348,8 +464,20 @@ where
     #[inline]
     fn trace(&self, tracer: &mut Tracer<'_>) {
         match self {
-            rust_alloc::borrow::Cow::Borrowed(b) => b.trace(tracer),
-            rust_alloc::borrow::Cow::Owned(o) => o.trace(tracer),
+            rust_alloc::borrow::Cow::Borrowed(b) => tracer.pinned(|tracer| b.trace(tracer)),
+            rust_alloc::borrow::Cow::Owned(o) => tracer.trace_child(o),
+        }
+    }
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+        if let rust_alloc::borrow::Cow::Owned(o) = self {
+            relocator.relocate_child(o);
         }
     }
 

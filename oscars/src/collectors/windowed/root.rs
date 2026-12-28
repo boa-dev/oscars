@@ -11,7 +11,7 @@ use crate::collectors::traced::{FromHandle, RootHandle};
 ///
 /// Built by [`MutationContext::root`] from a `Gc<T>`, so the type is the
 /// handle's; only the `unsafe` [`cast`](Self::cast) changes it. Keeps its
-/// object alive across collections.
+/// object alive across collections and follows it when compaction moves it.
 /// `Clone` registers another entry and `Drop` removes this one.
 ///
 /// Branded by the window it was made in. A root from a

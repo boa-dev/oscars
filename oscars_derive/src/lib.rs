@@ -7,7 +7,7 @@ use syn::{
     Ident,
     parse::{Parse, ParseStream},
 };
-use synstructure::{AddBounds, Structure, decl_derive};
+use synstructure::{AddBounds, BindStyle, Structure, decl_derive};
 
 decl_derive! {
     [Trace, attributes(oscars_gc, unsafe_ignore_trace)] =>
@@ -176,8 +176,9 @@ decl_derive! {
     derive_relocating_trace
 }
 
-/// Derives `collectors::traced::Trace`: every field is traced with its own
-/// `Trace::trace`.
+/// Derives `collectors::traced::Trace`, relocation included: every field is
+/// traced with `trace_child` and relocated with `relocate_child`, so a field
+/// type that cannot relocate its own edges gets them pinned.
 fn derive_relocating_trace(mut s: Structure<'_>) -> proc_macro2::TokenStream {
     let drop_guard = drop_guard(&s);
     s.filter(|bi| {
@@ -191,9 +192,14 @@ fn derive_relocating_trace(mut s: Structure<'_>) -> proc_macro2::TokenStream {
         &quote!(::oscars::collectors::traced::Trace),
         &quote!(::oscars::collectors::traced::Finalize),
     );
-    let trace_body = s.each(|bi| quote!(::oscars::collectors::traced::Trace::trace(#bi, tracer)));
+    let trace_body =
+        s.each(|bi| quote!(::oscars::collectors::traced::Tracer::trace_child(tracer, #bi)));
     let finalize_body =
         s.each(|bi| quote!(::oscars::collectors::traced::Trace::run_finalizer(#bi)));
+    let mut by_mut = s.clone();
+    by_mut.bind_with(|_| BindStyle::RefMut);
+    let relocate_body = by_mut
+        .each(|bi| quote!(::oscars::collectors::traced::Relocator::relocate_child(relocator, #bi)));
     s.add_bounds(AddBounds::Fields);
     let trace_impl = s.unsafe_bound_impl(
         quote!(::oscars::collectors::traced::Trace),
@@ -202,6 +208,17 @@ fn derive_relocating_trace(mut s: Structure<'_>) -> proc_macro2::TokenStream {
             #[allow(unused_variables)]
             fn trace(&self, tracer: &mut ::oscars::collectors::traced::Tracer<'_>) {
                 match *self { #trace_body }
+            }
+
+            #[inline]
+            fn is_relocatable(&self) -> bool {
+                true
+            }
+
+            #[inline]
+            #[allow(unused_variables)]
+            fn relocate(&mut self, relocator: &mut ::oscars::collectors::traced::Relocator<'_>) {
+                match *self { #relocate_body }
             }
 
             #[inline]

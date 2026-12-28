@@ -4,7 +4,7 @@ use core::cell::Cell;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 
-use super::{Finalize, Trace, Tracer, Write};
+use super::{Finalize, Relocator, Trace, Tracer, Write};
 use crate::collectors::traced::mark::MarkBits;
 use crate::collectors::traced::trace::sealed::{Edge, FromEdge};
 use crate::collectors::traced::trace::{DropKind, GcPointer, VTable};
@@ -12,11 +12,12 @@ use crate::collectors::traced::weak_table::WeakIndex;
 use crate::collectors::traced::{ObjectId, Unsize, unsize_sealed};
 
 /// Per-object header: a static vtable pointer (which carries the type id),
-/// the allocation's identity, its weak-table slot, and mark and finalize
-/// bits.
+/// the allocation's identity, its weak-table slot, and mark, pin and
+/// finalize bits.
 pub struct GcHeader {
     pub(crate) vtable: &'static VTable,
-    /// Unique per allocation and never reused: this is [`Gc::identity`]. Set to
+    /// Unique per allocation, never reused, and carried along when the
+    /// object is relocated: this is [`Gc::identity`]. Set to
     /// [`ObjectId::FREED`] before the slot is released. Also validates
     /// ephemeron registry entries during a cycle, while the heap is mapped.
     pub(crate) alloc_id: ObjectId,
@@ -25,6 +26,10 @@ pub struct GcHeader {
     /// during sweep.
     pub(crate) weak_index: Cell<Option<WeakIndex>>,
     pub(crate) marked: Cell<bool>,
+    /// Set during marking when something points at this object through an
+    /// edge that cannot be rewritten; the object must not move this cycle.
+    /// Cleared when the object is first marked in a cycle.
+    pub(crate) pinned: Cell<bool>,
     /// `Trace::needs_finalize` of the object's type: whether a dead object's
     /// `vtable.finalize` must run. Written at allocation, because a trait
     /// method cannot be evaluated into the `const` vtable.
@@ -40,12 +45,13 @@ impl GcHeader {
             alloc_id,
             weak_index: Cell::new(None),
             marked: Cell::new(false),
+            pinned: Cell::new(false),
             needs_finalize,
         }
     }
 
-    /// Whether this slot no longer holds a live object: swept, but kept
-    /// mapped for diagnostics.
+    /// Whether this slot no longer holds a live object: swept, or moved
+    /// away by compaction, but kept mapped for diagnostics.
     #[inline]
     pub(crate) fn is_dead(&self) -> bool {
         self.alloc_id.is_dead()
@@ -70,7 +76,16 @@ impl MarkBits for GcHeader {
 
     #[inline]
     fn try_mark(&self) -> bool {
-        !self.marked.replace(true)
+        let newly_marked = !self.marked.replace(true);
+        if newly_marked {
+            self.pinned.set(false);
+        }
+        newly_marked
+    }
+
+    #[inline]
+    fn pin(&self) {
+        self.pinned.set(true);
     }
 }
 
@@ -91,9 +106,13 @@ pub(crate) static UNINIT_VTABLE: VTable = VTable {
     type_name: || "<uninit>",
     trace: |_, _| {},
     type_id: || typeid::of::<()>(),
+    relocate: |_, _| {},
     finalize: |_| {},
     drop_in_place: |_| {},
     drop_kind: DropKind::Never,
+    // Never read: a half-built object is unreachable by the next
+    // collection, so it is swept, never evacuated.
+    align: core::mem::align_of::<GcHeader>(),
 };
 
 impl<T> GcBox<core::mem::MaybeUninit<T>> {
@@ -147,9 +166,22 @@ impl<T: ?Sized> Clone for Gc<'_, T> {
 impl<T: ?Sized> Copy for Gc<'_, T> {}
 
 impl<T: ?Sized> Edge for Gc<'_, T> {
+    const THIN: bool = size_of::<NonNull<GcBox<T>>>() == size_of::<NonNull<u8>>();
+
     #[inline]
     fn edge_ptr(&self) -> NonNull<u8> {
         self.erased()
+    }
+
+    #[inline]
+    fn set_edge_ptr(&mut self, new: NonNull<u8>) {
+        assert!(
+            Self::THIN,
+            "relocated through an unsized handle, whose target is pinned"
+        );
+        // SAFETY: a thin `NonNull<GcBox<T>>` has exactly the representation
+        // of a `NonNull<u8>`, and `new` is a live `GcBox<T>`.
+        self.ptr = unsafe { core::mem::transmute_copy::<NonNull<u8>, NonNull<GcBox<T>>>(&new) };
     }
 }
 
@@ -223,7 +255,9 @@ impl<'gc, T: ?Sized> Gc<'gc, T> {
         a.ptr.cast::<u8>() == b.ptr.cast::<u8>()
     }
 
-    /// Stable identity: unique per allocation in this heap, never reused.
+    /// Stable identity: unique per allocation in this heap, never reused, and
+    /// unchanged when the collector relocates the object. Hash on this, not
+    /// on the address, which compaction changes.
     #[inline]
     #[must_use]
     pub fn identity(self) -> ObjectId {
@@ -321,6 +355,13 @@ impl<T: ?Sized> core::ops::Deref for Gc<'_, T> {
                     (header.vtable.type_name)()
                 );
             }
+            if header.alloc_id == ObjectId::MOVED {
+                panic!(
+                    "[stale-handle] dereferenced a {} that compaction moved: the \
+                     handle was never reported to the collector",
+                    (header.vtable.type_name)()
+                );
+            }
         }
         // SAFETY: the referent is live for the whole window: a `Gc` cannot
         // escape its window and collection cannot occur inside one.
@@ -347,11 +388,21 @@ impl<T: core::fmt::Display + ?Sized> core::fmt::Display for Gc<'_, T> {
     }
 }
 
-// SAFETY: a `Gc` is exactly one edge.
+// SAFETY: a `Gc` is exactly one edge, rewritten in place by `relocate`.
 unsafe impl<T: ?Sized> Trace for Gc<'_, T> {
     #[inline]
     fn trace(&self, tracer: &mut Tracer<'_>) {
         tracer.visit(self);
+    }
+
+    #[inline]
+    fn is_relocatable(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+        relocator.relocate(self);
     }
 
     /// The target is finalized as its own object.

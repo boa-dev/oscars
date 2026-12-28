@@ -9,8 +9,9 @@
 //!   reference per member is both sufficient and cheaper.
 //!
 //! Both are keyed by the key's [`Gc::identity`], not its address: identity is
-//! unique per allocation, so an entry cannot collide with a later object
-//! that reuses a dead key's slot. Dead entries linger until `prune`.
+//! unique per allocation and survives relocation, so an entry can neither go
+//! stale when its key moves nor collide with a later object that reuses a
+//! dead key's slot. Dead entries linger until `prune`.
 //!
 //! Mutation (`insert`, `add`, `remove`, `prune`) is on `Write<WeakMap>` and
 //! `Write<WeakSet>`, as a generational collector's barrier needs: reach it
@@ -23,7 +24,7 @@ use hashbrown::HashMap;
 use super::MutationContext;
 use super::gc::Gc;
 use super::weak::{Ephemeron, Weak};
-use super::{Finalize, ObjectId, Trace, Tracer, Write};
+use super::{Finalize, ObjectId, Relocator, Trace, Tracer, Write};
 
 /// A map whose entries vanish when their key is collected.
 ///
@@ -108,12 +109,22 @@ impl<'gc, K: Trace + Finalize + ?Sized, V: Trace + Finalize> WeakMap<'gc, K, V> 
     }
 }
 
-// SAFETY: the ephemerons are ordinary strong edges; each ephemeron's own
-// `Trace` is what withholds its key and value.
+// SAFETY: the ephemerons are ordinary strong edges, relocated in place; each
+// ephemeron's own `Trace` is what withholds its key and value.
 unsafe impl<K: ?Sized, V> Trace for WeakMap<'_, K, V> {
     fn trace(&self, tracer: &mut Tracer<'_>) {
         for eph in self.entries.borrow().values() {
             tracer.visit(eph);
+        }
+    }
+
+    fn is_relocatable(&self) -> bool {
+        true
+    }
+
+    fn relocate(&mut self, relocator: &mut Relocator<'_>) {
+        for eph in self.entries.get_mut().values_mut() {
+            relocator.relocate(eph);
         }
     }
 
@@ -206,6 +217,10 @@ impl<'gc, K: Trace + Finalize + ?Sized> WeakSet<'gc, K> {
 // SAFETY: membership is weak by construction, so there are no edges to visit.
 unsafe impl<K: ?Sized> Trace for WeakSet<'_, K> {
     fn trace(&self, _: &mut Tracer<'_>) {}
+
+    fn is_relocatable(&self) -> bool {
+        true
+    }
 
     fn needs_finalize() -> bool {
         false

@@ -1,6 +1,6 @@
 //! The heap `windowed` allocates from: `mempool3`'s size-class slabs. The
 //! collector is written against [`Heap`]. Allocations go through
-//! [`alloc_layout`].
+//! [`alloc_layout`], evacuation through [`evacuate`].
 //!
 //! Allocation is split into an inlined fast path, which for a layout known at
 //! compile time folds down to a few loads, a compare and a store, and an
@@ -20,6 +20,7 @@ mod backend {
     use rust_alloc::alloc::{alloc, dealloc, handle_alloc_error};
     use rust_alloc::vec::Vec;
 
+    pub(crate) use crate::alloc::mempool3::Evacuation;
     pub use crate::alloc::mempool3::PoolAllocError as HeapError;
     use crate::alloc::mempool3::PoolAllocator;
 
@@ -102,7 +103,9 @@ mod backend {
     /// large-object space for allocations bigger than its largest size
     /// class.
     ///
-    /// A large object has an allocation of its own.
+    /// A large object has an allocation of its own and never moves:
+    /// compaction only plans slab pools, so it never offers one as a
+    /// source.
     pub(crate) struct Heap {
         pool: PoolAllocator<'static>,
         /// Per cache key, the page allocations come from.
@@ -267,6 +270,19 @@ mod backend {
                 .chain(self.large.iter().map(|l| l.ptr))
         }
 
+        /// Bytes of every live slot (its size class) and large object (its
+        /// own size): the sum of what [`alloc_layout`](Self::alloc_layout)
+        /// charged for them.
+        pub(crate) fn live_bytes(&self) -> usize {
+            let slots: usize = self
+                .pool
+                .slot_pools
+                .iter()
+                .map(|pool| pool.slot_size * pool.live.get())
+                .sum();
+            slots + self.large.iter().map(|l| l.layout.size()).sum::<usize>()
+        }
+
         /// The live slot or large object starting exactly at `addr`, as a
         /// pointer derived from its allocation.
         #[must_use]
@@ -293,6 +309,64 @@ mod backend {
                 cursor.page = None;
                 cursor.scan = None;
             }
+        }
+
+        #[must_use]
+        pub(crate) fn plan_evacuation(
+            &self,
+            max_live_percent: usize,
+            movable: impl Fn(NonNull<u8>) -> bool,
+        ) -> Option<Evacuation> {
+            self.pool.plan_evacuation(max_live_percent, movable)
+        }
+
+        pub(crate) fn evacuation_sources<'a>(
+            &'a self,
+            evacuation: &'a Evacuation,
+        ) -> impl Iterator<Item = NonNull<u8>> + 'a {
+            self.pool.evacuation_sources(evacuation)
+        }
+
+        /// The slot's pool knows its alignment, so `_align` is unused.
+        pub(crate) fn evacuate(
+            &mut self,
+            evacuation: &mut Evacuation,
+            ptr: NonNull<u8>,
+            _align: usize,
+        ) -> Result<NonNull<u8>, HeapError> {
+            self.pool.evacuate(evacuation, ptr)
+        }
+
+        pub(crate) fn finish_evacuation(&mut self, evacuation: &Evacuation) {
+            self.pool.finish_evacuation(evacuation);
+        }
+
+        /// Slab pools, then one single-slot "pool" per large object.
+        #[cfg(feature = "heap-stats")]
+        pub(crate) fn pool_occupancy(
+            &self,
+        ) -> impl Iterator<Item = crate::alloc::mempool3::PoolOccupancy> + '_ {
+            self.pool.pool_occupancy().chain(self.large.iter().map(|l| {
+                crate::alloc::mempool3::PoolOccupancy {
+                    slot_size: l.layout.size(),
+                    slot_count: 1,
+                    live: 1,
+                    bytes: l.layout.size(),
+                }
+            }))
+        }
+
+        /// The owning pool's index and slot size; a large object counts as
+        /// a pool of its own, numbered after the slab pools.
+        #[cfg(feature = "heap-stats")]
+        pub(crate) fn locate(&self, ptr: NonNull<u8>) -> Option<(usize, usize)> {
+            self.pool.locate(ptr).or_else(|| {
+                let index = self.large_index(ptr.addr().get())?;
+                Some((
+                    self.pool.pools_len() + index,
+                    self.large[index].layout.size(),
+                ))
+            })
         }
     }
 
@@ -397,7 +471,8 @@ mod backend {
         }
 
         /// Each allocation is charged its slot's size class, or a large
-        /// object's own size, on the cached, uncached and large paths.
+        /// object's own size, on the cached, uncached and large paths, and
+        /// `live_bytes` is what the live ones were charged.
         #[test]
         fn allocations_are_charged_their_slot_size() {
             let mut heap = Heap::default();
@@ -413,15 +488,17 @@ mod backend {
                 (first_bytes, cached_bytes, uncached_bytes, large_bytes),
                 (112, 112, 1024, 70_000)
             );
+            assert_eq!(heap.live_bytes(), 2 * 112 + 1024 + 70_000);
             for ptr in [first, uncached, large] {
                 assert!(heap.free_slot(ptr));
             }
+            assert_eq!(heap.live_bytes(), 112);
         }
     }
 }
 
-pub(crate) use backend::Heap;
 pub(crate) use backend::HeapError;
+pub(crate) use backend::{Evacuation, Heap};
 
 #[cfg(test)]
 std::thread_local! {
@@ -469,4 +546,20 @@ fn alloc_error(err: HeapError, layout: Layout) -> AllocError {
             AllocError::too_large(layout)
         }
     }
+}
+
+/// Bytes of the live objects, counted as [`alloc_layout`] charged them.
+pub(crate) fn live_bytes(heap: &Heap) -> usize {
+    heap.live_bytes()
+}
+
+/// Copies the evacuation source at `ptr`, an object aligned to `align`, and
+/// records the move.
+pub(crate) fn evacuate(
+    heap: &mut Heap,
+    evacuation: &mut Evacuation,
+    ptr: NonNull<u8>,
+    align: usize,
+) -> Result<NonNull<u8>, HeapError> {
+    heap.evacuate(evacuation, ptr, align)
 }

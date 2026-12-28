@@ -6,15 +6,16 @@ use core::ptr::{NonNull, addr_of, addr_of_mut};
 
 use rust_alloc::boxed::Box;
 
-use super::{GcConfig, GcContext, MutationContext, Tracer};
+use super::{GcConfig, GcContext, MutationContext, Trace, Tracer};
 
 /// A heap and one mutation window held open for the heap's whole life.
 ///
 /// For an embedder that cannot close windows, such as an interpreter whose
 /// values hold `Gc<'static, _>` handles: it allocates through
 /// [`mc`](Self::mc) and collects only at its own safepoints, through
-/// [`collect_at_safepoint`](Self::collect_at_safepoint), tracing the
-/// handles it holds.
+/// [`collect_at_safepoint`](Self::collect_at_safepoint) or
+/// [`collect_at_safepoint_compacting`](Self::collect_at_safepoint_compacting),
+/// tracing the handles it holds.
 ///
 /// Dropping it destroys the heap, unless a [`RootPin`](super::RootPin) is
 /// alive: the embedder then still holds a borrow into a pinned object, and
@@ -110,6 +111,20 @@ impl DetachedContext {
     {
         // SAFETY: the caller's contract.
         unsafe { self.heap().collect_at_safepoint(trace_roots) }
+    }
+
+    /// [`GcContext::collect_at_safepoint_compacting`] on the heap.
+    ///
+    /// # Safety
+    ///
+    /// As [`GcContext::collect_at_safepoint_compacting`].
+    pub unsafe fn collect_at_safepoint_compacting<R, P>(&self, roots: &mut R, pinned: P)
+    where
+        R: Trace + ?Sized,
+        P: FnOnce(&mut Tracer<'_>),
+    {
+        // SAFETY: the caller's contract.
+        unsafe { self.heap().collect_at_safepoint_compacting(roots, pinned) }
     }
 }
 

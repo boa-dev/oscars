@@ -1,5 +1,5 @@
 //! The tracing core of `windowed`: the [`Trace`] contract,
-//! the [`Tracer`] handed to it, `Trace` for the standard
+//! the [`Tracer`] and [`Relocator`] handed to it, `Trace` for the standard
 //! containers, the cells and their write proof [`Write`], the root table
 //! with its handles, and the mark sink.
 //!
@@ -23,8 +23,10 @@ pub use crate::{field, unsize, variant};
 pub use barrier::Write;
 pub use cell::{GcCell, GcRef, GcRefCell, GcRefMut};
 pub use id::{HeapId, ObjectId};
+#[cfg(feature = "scan-stats")]
+pub use mark::ScanStats;
 pub use root::{Mutator, PersistentRoot, RootHandle, RootPin, Rootable, TracedRef};
-pub use trace::{EdgeStack, Finalize, GcPointer, Trace, Tracer};
+pub use trace::{EdgeStack, Finalize, GcPointer, Relocator, Trace, Tracer};
 
 pub(crate) use id::IdCounter;
 pub(crate) use root::sealed::{FromHandle, Window};

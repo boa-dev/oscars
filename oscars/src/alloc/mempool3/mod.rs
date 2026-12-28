@@ -7,9 +7,11 @@ use rust_alloc::alloc::{Layout, LayoutError};
 use rust_alloc::vec::Vec;
 
 mod alloc;
+mod evacuate;
 
 use alloc::{BumpPage, SlotPool};
 pub use alloc::{ErasedPoolPointer, PoolItem, PoolPointer};
+pub use evacuate::Evacuation;
 
 #[cfg(test)]
 mod tests;
@@ -60,6 +62,17 @@ fn size_class_index_for(size: usize, align: usize) -> Option<usize> {
 
 const DEFAULT_PAGE_SIZE: usize = 262_144;
 const DEFAULT_HEAP_THRESHOLD: usize = 2_097_152;
+
+/// One slot pool's occupancy; see [`PoolAllocator::pool_occupancy`].
+#[cfg(feature = "heap-stats")]
+#[derive(Debug, Clone, Copy)]
+pub struct PoolOccupancy {
+    pub slot_size: usize,
+    pub slot_count: usize,
+    pub live: usize,
+    /// Bytes the pool holds from the global allocator, bitmap included.
+    pub bytes: usize,
+}
 
 #[derive(Debug)]
 pub struct PoolAllocator<'alloc> {
@@ -145,6 +158,25 @@ impl<'alloc> PoolAllocator<'alloc> {
         self.slot_pools.iter().find_map(|p| p.live_slot_at(addr))
     }
 
+    /// Per-pool occupancy of every active slot pool, for fragmentation
+    /// diagnostics.
+    #[cfg(feature = "heap-stats")]
+    pub fn pool_occupancy(&self) -> impl Iterator<Item = PoolOccupancy> + '_ {
+        self.slot_pools.iter().map(|pool| PoolOccupancy {
+            slot_size: pool.slot_size,
+            slot_count: pool.slot_count,
+            live: pool.live.get(),
+            bytes: pool.layout.size(),
+        })
+    }
+
+    /// The owning pool's index and slot size for a slot pointer.
+    #[cfg(feature = "heap-stats")]
+    pub(crate) fn locate(&self, ptr: NonNull<u8>) -> Option<(usize, usize)> {
+        let idx = self.find_pool_idx(ptr)?;
+        Some((idx, self.slot_pools[idx].slot_size))
+    }
+
     pub fn is_below_threshold(&self) -> bool {
         // keep 25% headroom so collection fires before the last page fills
         let margin = self.heap_threshold / 4;
@@ -227,26 +259,30 @@ impl<'alloc> PoolAllocator<'alloc> {
             }
         }
 
-        self.alloc_slot_slow(sc_idx, align)
+        let (_, slot_ptr) = self.alloc_slot_slow(sc_idx, align, &[])?;
+        Ok(slot_ptr)
     }
 
     /// Claims a slot of size class `sc_idx` aligned to `align`, from any
-    /// pool with room, else from a recycled or fresh pool.
+    /// pool not flagged in `avoid` (indexed by pool), else from a recycled
+    /// or fresh pool. Returns the owning pool's index and the slot.
     fn alloc_slot_slow(
         &mut self,
         sc_idx: usize,
         align: usize,
-    ) -> Result<NonNull<u8>, PoolAllocError> {
+        avoid: &[bool],
+    ) -> Result<(usize, NonNull<u8>), PoolAllocError> {
         let slot_size = SIZE_CLASSES[sc_idx];
 
         // try existing pools with matching slot_size first
         for (i, pool) in self.slot_pools.iter().enumerate().rev() {
             if pool.slot_size == slot_size
                 && pool.align >= align
+                && !avoid.get(i).copied().unwrap_or(false)
                 && let Some(slot_ptr) = pool.alloc_slot()
             {
                 self.alloc_cache[sc_idx].set(i);
-                return Ok(slot_ptr);
+                return Ok((i, slot_ptr));
             }
         }
 
@@ -275,7 +311,7 @@ impl<'alloc> PoolAllocator<'alloc> {
         self.sorted_ranges.insert(spos, (base, end, insert_idx));
         self.slot_pools.push(pool);
         self.alloc_cache[sc_idx].set(insert_idx);
-        Ok(slot_ptr)
+        Ok((insert_idx, slot_ptr))
     }
 
     /// drops the value at `ptr` and returns the slot to the allocator

@@ -10,14 +10,14 @@ fn root_handle_keeps_its_object_alive() {
     let root = ctx.mutate(|mc| mc.root_erased(mc.alloc(Noisy(Rc::clone(&drops)))));
     let clone = root.clone();
     ctx.collect();
-    ctx.collect();
-    ctx.collect();
+    ctx.collect_compacting();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 0, "rooted value must survive");
     drop(root);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 0, "the clone still roots it");
     drop(clone);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(
         drops.get(),
         1,
@@ -37,10 +37,10 @@ fn root_in_same_context_roots_the_other_object() {
         (first, second)
     });
     assert_eq!(second.heap_id(), first.heap_id());
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 0, "the new root keeps its object alive");
     drop(second);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 1);
     drop(first);
 }
@@ -216,16 +216,16 @@ fn traced_ref_marks_its_target_strongly() {
         (mc.root_persistent::<OwnerFamily<Noisy>>(owner), traced)
     });
     ctx.collect();
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 0, "a traced owner keeps its target");
     let rooted = ctx
         .mutate(|mc| traced.root(&mc).map(Root::erase))
         .expect("target alive");
     drop(owner_root);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 0, "the root from `TracedRef::root` keeps it");
     drop(rooted);
-    ctx.collect();
+    ctx.collect_compacting();
     assert_eq!(drops.get(), 1, "not a root: dies with its owner");
     ctx.mutate(|mc| {
         assert!(traced.get_in(&mc).is_none());
@@ -326,7 +326,7 @@ fn foreign_traced_refs_are_not_traced() {
         let owner = mc.alloc(owner(Vec::from([foreign])));
         (mc.root_persistent::<OwnerFamily<Leaf>>(owner), weak)
     });
-    b.collect();
+    b.collect_compacting();
     b.mutate(|mc| {
         assert!(
             !bystander.is_alive(&mc),

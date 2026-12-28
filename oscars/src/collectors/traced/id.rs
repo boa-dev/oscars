@@ -19,18 +19,27 @@ impl HeapId {
 }
 
 /// An allocation's identity: unique per allocation in its context, never
-/// reused.
+/// reused, and unchanged when the collector relocates the object.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ObjectId(u64);
 
 impl ObjectId {
     /// Written over a released slot's id.
     pub(crate) const FREED: Self = Self(u64::MAX);
+    /// Written over the id of a slot whose object compaction moved, when a
+    /// poison mode keeps the old slot mapped.
+    pub(crate) const MOVED: Self = Self(u64::MAX - 1);
 
-    /// Freed: the slot no longer holds a live object.
+    /// Freed or moved away: the slot no longer holds a live object.
     #[inline]
     pub(crate) fn is_dead(self) -> bool {
-        self == Self::FREED
+        self >= Self::MOVED
+    }
+
+    /// The raw value, for `heap-stats`' generation arithmetic.
+    #[cfg(feature = "heap-stats")]
+    pub(crate) fn raw(self) -> u64 {
+        self.0
     }
 }
 
@@ -42,13 +51,13 @@ impl IdCounter {
     /// The next id, claimed.
     ///
     /// # Panics
-    /// Once the ids below the dead sentinel are used up.
+    /// Once the ids below the dead sentinels are used up.
     #[inline]
     pub(crate) fn claim(&self) -> ObjectId {
         self.try_claim().expect("allocation id space exhausted")
     }
 
-    /// The next id, claimed; `None` once the ids below the dead sentinel
+    /// The next id, claimed; `None` once the ids below the dead sentinels
     /// are used up.
     #[inline]
     pub(crate) fn try_claim(&self) -> Option<ObjectId> {
