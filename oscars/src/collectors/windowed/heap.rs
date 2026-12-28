@@ -423,6 +423,27 @@ mod backend {
 pub(crate) use backend::Heap;
 pub(crate) use backend::HeapError;
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_NEXT_ALLOC: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Makes this thread's next allocation fail, to reach the error path of a
+/// heap that otherwise only fails by aborting.
+#[cfg(test)]
+pub(crate) fn fail_next_alloc() {
+    FAIL_NEXT_ALLOC.with(|fail| fail.set(true));
+}
+
+/// The failure [`fail_next_alloc`] asked for, if any.
+#[cfg(test)]
+fn forced_failure() -> Result<(), AllocError> {
+    if FAIL_NEXT_ALLOC.with(|fail| fail.replace(false)) {
+        return Err(AllocError::OutOfMemory);
+    }
+    Ok(())
+}
+
 /// Claims uninitialised space for `layout`, and returns the bytes it
 /// occupies (header included, rounded up to the slot). Never
 /// fails for being too large: a layout no size class fits gets an
@@ -432,6 +453,8 @@ pub(crate) fn alloc_layout(
     heap: &mut Heap,
     layout: Layout,
 ) -> Result<(NonNull<u8>, usize), AllocError> {
+    #[cfg(test)]
+    forced_failure()?;
     let claimed = heap.alloc_layout(layout);
     claimed.map_err(|err| alloc_error(err, layout))
 }

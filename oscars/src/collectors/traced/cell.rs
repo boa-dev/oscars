@@ -13,8 +13,8 @@
 //!
 //! - A `Gc` derefs to `&T` only, so a heap value changes only through
 //!   interior mutability. Every interior-mutable type that can hold an edge
-//!   ([`GcRefCell`], [`GcCell`]) mutates only through `&Write<Self>`
-//!   ([`Write`]). `std`'s `Cell` implements `Trace` only
+//!   ([`GcRefCell`], [`GcCell`], `WeakMap`, `WeakSet`) mutates only through
+//!   `&Write<Self>` ([`Write`]). `std`'s `Cell` implements `Trace` only
 //!   around primitives, and `RefCell` not at all.
 //! - `Gc::write(&self) -> &Write<T>` runs the barrier (windowed does
 //!   nothing) and is the only safe source of a
@@ -253,6 +253,47 @@ unsafe impl<T: Trace> Trace for GcCell<T> {
     fn trace(&self, tracer: &mut Tracer<'_>) {
         // SAFETY: tracing never runs while a `&mut` to the contents exists.
         unsafe { &*self.0.as_ptr() }.trace(tracer);
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        self.finalize_fields();
+    }
+
+    #[inline]
+    fn finalize_fields(&self) {
+        if Self::finalizes_value() {
+            // A finalizer can reach this cell through a `Gc` to its owner and
+            // replace the value under a `&T` into the cell. So it runs on a
+            // bitwise copy, which nothing aliases; the copy is never dropped
+            // and, without drop glue, owns nothing a replacement frees.
+            // SAFETY: no `&mut` to the contents exists while finalizers
+            // run, and `T` has no drop glue (`finalizes_value`).
+            let copy = core::mem::ManuallyDrop::new(unsafe { self.0.as_ptr().read() });
+            copy.run_finalizer();
+        }
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool {
+        Self::finalizes_value()
+    }
+}
+
+impl<T: Trace> GcCell<T> {
+    /// Whether the value has a finalizer to run.
+    ///
+    /// # Panics
+    /// If it has one and drop glue: such a value cannot be copied out to
+    /// finalize (see `finalize_fields`). Put it in a [`GcRefCell`] instead.
+    fn finalizes_value() -> bool {
+        let needs = T::needs_finalize();
+        assert!(
+            !needs || !core::mem::needs_drop::<T>(),
+            "GcCell<{}> cannot finalize a value with drop glue; use GcRefCell",
+            core::any::type_name::<T>()
+        );
+        needs
     }
 }
 impl<T> Finalize for GcCell<T> {

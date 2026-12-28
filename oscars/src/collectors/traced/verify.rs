@@ -7,8 +7,10 @@ use core::ptr::NonNull;
 
 use rust_alloc::vec::Vec;
 
+use super::id::HeapId;
 use super::mark::{MarkBits, header};
 use super::trace::{EdgeCollector, Tracer};
+use super::weak_table::WeakTable;
 
 /// After marking: every edge out of a marked object among `live` points at
 /// another marked object. A violation means some type's `Trace` impl misses
@@ -17,7 +19,11 @@ use super::trace::{EdgeCollector, Tracer};
 /// # Safety
 /// Every pointer in `live` must be an allocated object of a heap whose
 /// header is `H`.
-pub(crate) unsafe fn verify_marked_edges<H: MarkBits>(live: impl Iterator<Item = NonNull<u8>>) {
+pub(crate) unsafe fn verify_marked_edges<H: MarkBits>(
+    live: impl Iterator<Item = NonNull<u8>>,
+    weaks: &WeakTable,
+    heap_id: HeapId,
+) {
     let mut bad: Vec<(&'static str, &'static str)> = Vec::new();
     for ptr in live {
         // SAFETY: guaranteed by the caller.
@@ -26,7 +32,7 @@ pub(crate) unsafe fn verify_marked_edges<H: MarkBits>(live: impl Iterator<Item =
             continue;
         }
         // SAFETY: checked not dead above.
-        for edge in unsafe { edges_of(referrer, ptr) } {
+        for edge in unsafe { edges_of(referrer, ptr, weaks, heap_id) } {
             // SAFETY: an edge always names an object of this heap.
             let child = unsafe { header::<H>(edge) };
             if !child.is_marked() {
@@ -53,8 +59,13 @@ pub(crate) unsafe fn verify_marked_edges<H: MarkBits>(live: impl Iterator<Item =
 ///
 /// # Safety
 /// `ptr` must be an allocated, not dead object whose header is `header`.
-unsafe fn edges_of<H: MarkBits>(header: &H, ptr: NonNull<u8>) -> impl Iterator<Item = NonNull<u8>> {
-    let mut edges = EdgeCollector::new();
+unsafe fn edges_of<H: MarkBits>(
+    header: &H,
+    ptr: NonNull<u8>,
+    weaks: &WeakTable,
+    heap_id: HeapId,
+) -> impl Iterator<Item = NonNull<u8>> {
+    let mut edges = EdgeCollector::new(weaks, heap_id);
     // SAFETY: guaranteed by the caller; the vtable was installed for the
     // object's type.
     unsafe { (header.vtable().trace)(ptr, &mut Tracer::new(&mut edges)) };

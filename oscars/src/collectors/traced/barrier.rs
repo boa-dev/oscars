@@ -15,8 +15,8 @@ use rust_alloc::boxed::Box;
 /// [`variant!`](crate::variant), [`unbox`](Self::unbox),
 /// [`get`](Self::get)), from [`from_mut`](Self::from_mut), or from the
 /// `unsafe` [`assume`](Self::assume). Interior mutability of heap values
-/// ([`GcRefCell`](super::GcRefCell), [`GcCell`](super::GcCell)) is
-/// reachable only through it. It derefs to `T` for reads.
+/// ([`GcRefCell`](super::GcRefCell), [`GcCell`](super::GcCell), `WeakMap`,
+/// `WeakSet`) is reachable only through it. It derefs to `T` for reads.
 ///
 /// A `&Write` or a guard borrowed from one must not be used across a
 /// collection: a collection resets the barrier state it proves.

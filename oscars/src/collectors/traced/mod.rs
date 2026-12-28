@@ -3,7 +3,7 @@
 //! containers, the cells and their write proof [`Write`], the root table
 //! with its handles, and the mark sink.
 //!
-//! The collector keeps its own header, heap, `Gc` and
+//! The collector keeps its own header, heap, `Gc`, weak references and
 //! collection, and re-exports these items as `windowed::Trace` and so on.
 //! The collector's header is its own; marking reaches it through
 //! `MarkBits`.
@@ -17,16 +17,17 @@ mod root;
 pub(crate) mod trace;
 pub(crate) mod unwind;
 pub(crate) mod verify;
+pub(crate) mod weak_table;
 
 pub use crate::{field, unsize, variant};
 pub use barrier::Write;
 pub use cell::{GcCell, GcRef, GcRefCell, GcRefMut};
 pub use id::{HeapId, ObjectId};
-pub use root::{Mutator, PersistentRoot, RootHandle, Rootable};
-pub use trace::{Finalize, GcPointer, Trace, Tracer};
+pub use root::{Mutator, PersistentRoot, RootHandle, RootPin, Rootable, TracedRef};
+pub use trace::{EdgeStack, Finalize, GcPointer, Trace, Tracer};
 
 pub(crate) use id::IdCounter;
-pub(crate) use root::sealed::Window;
+pub(crate) use root::sealed::{FromHandle, Window};
 pub(crate) use root::{RootTable, foreign_object};
 
 /// Coerces a `Gc<'gc, T>` to a `Gc<'gc, U>` for an unsized `U`, such as a
