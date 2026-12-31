@@ -235,6 +235,15 @@ pub(crate) use pauses::{MutatorClock, Timer};
 mod pauses {
     #[cfg(feature = "std")]
     use core::cell::Cell;
+    // `std::time::Instant::now` panics on `wasm32-unknown-unknown`, which has
+    // no clock; `web_time` reads `performance.now()` there instead.
+    #[cfg(all(
+        feature = "std",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ))]
+    use std::time::Instant;
+    #[cfg(all(feature = "std", target_family = "wasm", target_os = "unknown"))]
+    use web_time::Instant;
 
     /// Pause histogram buckets: exact below 8 ns, then 8 log-linear buckets
     /// per power of two, so a percentile is off by at most 1/8 of its value.
@@ -377,7 +386,7 @@ mod pauses {
     /// Timer for one collection.
     pub(crate) struct Timer {
         #[cfg(feature = "std")]
-        start: std::time::Instant,
+        start: Instant,
     }
 
     impl Timer {
@@ -385,7 +394,7 @@ mod pauses {
             #[cfg(feature = "std")]
             {
                 Self {
-                    start: std::time::Instant::now(),
+                    start: Instant::now(),
                 }
             }
             #[cfg(not(feature = "std"))]
@@ -407,14 +416,14 @@ mod pauses {
     /// or the context's creation. Pacing divides allocation by this time.
     pub(crate) struct MutatorClock {
         #[cfg(feature = "std")]
-        since: Cell<std::time::Instant>,
+        since: Cell<Instant>,
     }
 
     impl MutatorClock {
         pub(crate) fn new() -> Self {
             Self {
                 #[cfg(feature = "std")]
-                since: Cell::new(std::time::Instant::now()),
+                since: Cell::new(Instant::now()),
             }
         }
 
@@ -436,7 +445,7 @@ mod pauses {
         /// The mutator resumes now.
         pub(crate) fn resume(&self) {
             #[cfg(feature = "std")]
-            self.since.set(std::time::Instant::now());
+            self.since.set(Instant::now());
         }
     }
 
